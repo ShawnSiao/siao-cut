@@ -16,7 +16,7 @@ Use this Skill when the user asks to 转写、润色字幕、翻译字幕、剪�
 
 - Use `siaocut --json` for every command. Treat `status: "error"` as a stop condition.
 - Do not edit SQLite, project data, or model metadata directly. The CLI is the only writer.
-- Run `health` before transcription. If `health.engines.asr` or `health.engines.ffmpeg` is `not_configured`, explain the missing local dependency; do not invent a transcript.
+- Run `health` before transcription. If `engines.asr` or `engines.ffmpeg` is `not_configured`, explain the missing local dependency and stop.
 - Use `transcribe <projectId> --model <absolute local model path> --expected-version <currentVersionId> [--language en|zh|auto]` only after the user has selected or installed a local model. Read `currentVersionId` from the latest project response. Existing subtitles additionally require `transcript replacement-preflight <projectId>` and explicit `--confirm-replace`; never infer replacement approval. This command sends neither media nor transcript to a network service.
 - Agent tasks receive text and timestamps, never the media path. Do not read media files to answer a task.
 - Claim an Agent task with `--payload-output <absolute path outside the repository>`. Read the complete task payload, including its unpredictable `leaseId` and `attemptCount`, from that file; the console response intentionally contains only compact metadata. Do not invent or reuse a lease ID from another attempt.
@@ -35,20 +35,27 @@ Use this Skill when the user asks to 转写、润色字幕、翻译字幕、剪�
 
 ## Project flow
 
+Run each step separately and check the JSON status before continuing. This example transcribes English and proposes Chinese subtitles.
+
 ```powershell
+$health = siaocut --json health | ConvertFrom-Json
 $imported = siaocut --json import "C:\Videos\talk.mp4" --title "产品发布口播" | ConvertFrom-Json
-siaocut --json transcribe $imported.projectId --model "$env:LOCALAPPDATA\SiaoCut\models\ggml-tiny.en.bin" --language en --expected-version $imported.project.history.currentVersionId
-siaocut --json workflow create <projectId> --kind translate --lang en
-$claimPayload = Join-Path $env:TEMP "siaocut-<taskId>-claim.json"
-siaocut --json task claim <taskId> --worker external-agent --payload-output $claimPayload
-$claim = Get-Content -LiteralPath $claimPayload -Raw | ConvertFrom-Json
+$projectId = $imported.projectId
+siaocut --json transcribe $projectId --model "$env:LOCALAPPDATA\SiaoCut\models\ggml-tiny.en.bin" --language en --expected-version $imported.project.history.currentVersionId
+$workflow = siaocut --json workflow create $projectId --kind translate --lang zh | ConvertFrom-Json
+$taskId = $workflow.taskId
+$workflowId = $workflow.workflowId
+$claimPayload = Join-Path $env:TEMP "siaocut-$taskId-claim.json"
+$receipt = siaocut --json task claim $taskId --worker external-agent --payload-output $claimPayload | ConvertFrom-Json
+if (-not $receipt.payloadFile.sha256 -or (Get-FileHash -LiteralPath $claimPayload -Algorithm SHA256).Hash -ne $receipt.payloadFile.sha256) { throw "Claim unavailable or hash mismatch" }
+$claim = Get-Content -LiteralPath $claimPayload -Raw -Encoding UTF8 | ConvertFrom-Json
 $leaseId = $claim.leaseId
 ```
 
-After the claim succeeds, verify `payloadFile.sha256`, read the complete JSON object from `$claimPayload`, then produce a response JSON file outside the repository and submit it:
+Translate every segment from the verified claim. Save the response JSON outside the repository and submit it with the same worker and lease.
 
 ```powershell
-siaocut --json task submit <taskId> --worker external-agent --lease-id $leaseId --response "C:\Temp\siaocut-response.json"
+siaocut --json task submit $taskId --worker external-agent --lease-id $leaseId --response "C:\Temp\siaocut-response.json"
 ```
 
 For `polish`, `translate`, `proofread`, `edit`, and `cut`, use this response shape:
@@ -73,7 +80,7 @@ For `cut`, keep `before` exact and set `after` to an empty string. Explain why t
 Copy `baseVersionId` exactly from the payload file. While working, renew the lease and report coarse progress:
 
 ```powershell
-siaocut --json task heartbeat <taskId> --worker external-agent --lease-id $leaseId --progress 0.5 --message "正在校对译文"
+siaocut --json task heartbeat $taskId --worker external-agent --lease-id $leaseId --progress 0.5 --message "正在校对译文"
 ```
 
 If processing cannot continue, use `task fail <taskId> --worker <worker> --lease-id <leaseId> --message <reason>`; do not submit partial content as complete. Failed or interrupted tasks can be returned to the queue with `task retry`. Use `task events <taskId> --after <eventId>` to read progress visible to the App.
@@ -81,8 +88,8 @@ If processing cannot continue, use `task fail <taskId> --worker <worker> --lease
 After submission, inspect the pending result without changing the project:
 
 ```powershell
-siaocut --json task diff <taskId>
-siaocut --json workflow status <workflowId>
+siaocut --json task diff $taskId
+siaocut --json workflow status $workflowId
 ```
 
 Use `task review <patchItemId> --action apply|keep` for one item. Use `task review-all <taskId> --action apply|keep` only when the user explicitly chooses the same action for every unresolved item. `keep` records the decision and preserves the current project text.
@@ -93,19 +100,19 @@ Use one workflow for one review objective. Supported kinds are `polish`, `transl
 
 ```powershell
 # Correct transcription errors and verbal clutter
-siaocut --json workflow create <projectId> --kind polish
+siaocut --json workflow create $projectId --kind polish
 
 # Translate after the source transcript has been reviewed
-siaocut --json workflow create <projectId> --kind translate --lang en
+siaocut --json workflow create $projectId --kind translate --lang en
 
 # Check spelling, punctuation, names, and terminology
-siaocut --json workflow create <projectId> --kind proofread
+siaocut --json workflow create $projectId --kind proofread
 
 # Propose semantic removals such as repetition or a failed take
-siaocut --json workflow create <projectId> --kind edit
+siaocut --json workflow create $projectId --kind edit
 
 # Propose complete spoken segments as soft cuts
-siaocut --json workflow create <projectId> --kind cut
+siaocut --json workflow create $projectId --kind cut
 ```
 
 Run `workflow continue <workflowId>` after an interruption or when the App asks the Agent to continue. It retries interrupted work, reports pending review, or confirms completion; it does not silently apply patches.
@@ -134,10 +141,11 @@ Poll with `auto status <workflowId>` and read durable events with `auto events <
 ## Cut and export flow
 
 ```powershell
-siaocut --json cut detect <projectId>
-siaocut --json cut apply <projectId> <cutId>
-siaocut --json audit <projectId>
-siaocut --json transcript export <projectId> --format srt -o "C:\Exports\talk.srt"
+siaocut --json cut detect $projectId
+# Set $cutId to the proposal explicitly approved by the user.
+siaocut --json cut apply $projectId $cutId
+siaocut --json audit $projectId
+siaocut --json transcript export $projectId --format srt -o "C:\Exports\talk.srt"
 ```
 
 Use `cut restore <projectId> <cutId>` for one proposal or `cut restore <projectId> --all` to restore the original timeline.
@@ -145,10 +153,10 @@ Use `cut restore <projectId> <cutId>` for one proposal or `cut restore <projectI
 For proxy preview and a final MP4:
 
 ```powershell
-siaocut --json media prepare <projectId>
-siaocut --json media timeline <projectId>
-siaocut --json video export <projectId> -o "C:\Exports\talk.mp4" --burn-subtitles
-siaocut --json video status <jobId>
+siaocut --json media prepare $projectId
+siaocut --json media timeline $projectId
+$export = siaocut --json video export $projectId -o "C:\Exports\talk.mp4" --burn-subtitles | ConvertFrom-Json
+siaocut --json video status $export.jobId
 ```
 
 The final export uses the same kept source ranges returned by `media timeline`. Do not calculate a second timeline in the Agent. Report the manifest path after the job reaches `completed`; the manifest records source and output hashes, applied cuts, encoder, duration map, and subtitle options.
@@ -157,8 +165,8 @@ For an explicitly approved local model download:
 
 ```powershell
 siaocut --json model list
-siaocut --json model install base
-siaocut --json model status <jobId>
+$install = siaocut --json model install base | ConvertFrom-Json
+siaocut --json model status $install.jobId
 siaocut --json model verify base
 ```
 

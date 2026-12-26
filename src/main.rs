@@ -42,6 +42,8 @@ mod project_commands;
 mod project_query;
 mod resource_jobs;
 mod runtime;
+#[cfg(test)]
+mod skill_examples_test;
 mod source_import;
 mod speaker;
 mod speech;
