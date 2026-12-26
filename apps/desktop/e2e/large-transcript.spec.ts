@@ -32,4 +32,33 @@ test("windows ten thousand rows and keeps an IME editor mounted while scrolling"
   expect(await page.evaluate(()=>{const pinned=(window as unknown as {pinnedEditor:HTMLTextAreaElement}).pinnedEditor;return pinned.isConnected&&pinned.value==="中文输入组合中";})).toBe(true);
   await page.locator(".segment-list").evaluate((node)=>node.dispatchEvent(new CustomEvent("transcript-locate",{detail:"large-9999"})));
   await expect(page.locator("[data-segment-id='large-9999']")).toBeVisible();
+
+  const timeline = page.locator(".subtitle-timeline-panel");
+  const buttons = timeline.locator(".subtitle-timeline-segment");
+  await expect(buttons).toHaveCount(0);
+  await page.locator(".selection-scope").click();
+  await timeline.getByRole("button", { name: "展开时间线" }).click();
+  await expect(buttons.first()).toHaveClass(/selected/);
+  expect(await buttons.count()).toBeLessThan(200);
+  await expect(timeline.locator(".subtitle-timeline-navigator path")).toHaveCount(2);
+  const scroll = timeline.locator(".subtitle-timeline-scroll");
+  await scroll.evaluate(node => { node.scrollLeft = node.scrollWidth; });
+  const last = timeline.getByRole("button", { name: /^字幕 10000，/ });
+  await expect(last).toBeVisible();
+  await last.focus();
+  await last.press("Enter");
+  await expect(timeline.locator(".subtitle-timeline-segment.selected")).toHaveCount(1);
+  await expect(last).toHaveClass(/selected/);
+  expect(await buttons.count()).toBeLessThan(200);
+  await timeline.getByRole("button", { name: "收起时间线" }).click();
+  await expect(buttons).toHaveCount(0);
+
+  await page.locator(".selection-scope").click();
+  await page.getByRole("region", { name: "字幕结构工具栏" }).getByRole("button", { name: "偏移" }).click();
+  const offset = page.getByRole("dialog", { name: "批量偏移字幕" });
+  await offset.getByLabel(/统一偏移/).fill("0.250");
+  await offset.getByRole("button", { name: "确认偏移 10000 段" }).click();
+  await expect(offset).toBeHidden();
+  await expect(page.getByText(/已将 10000 段字幕批量偏移 \+0.250 秒/)).toBeVisible();
+  await expect(page.getByLabel("项目命令").getByRole("button", { name: "撤销" })).toBeEnabled();
 });

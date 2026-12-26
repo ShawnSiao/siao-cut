@@ -134,6 +134,10 @@ pub enum ProjectOperation {
         start: f64,
         end: f64,
     },
+    OffsetAll {
+        segment_count: u32,
+        delta: f64,
+    },
     Offset {
         segment_ids: Vec<String>,
         delta: f64,
@@ -197,18 +201,21 @@ impl ProjectOperation {
                 "review",
                 "history",
             ],
-            Split { .. } | Merge { .. } | Timing { .. } | Offset { .. } | ImportSubtitle { .. } => {
-                &[
-                    "transcript",
-                    "translations",
-                    "edits",
-                    "speakers",
-                    "insights",
-                    "review",
-                    "timeline",
-                    "history",
-                ]
-            }
+            Split { .. }
+            | Merge { .. }
+            | Timing { .. }
+            | Offset { .. }
+            | OffsetAll { .. }
+            | ImportSubtitle { .. } => &[
+                "transcript",
+                "translations",
+                "edits",
+                "speakers",
+                "insights",
+                "review",
+                "timeline",
+                "history",
+            ],
             ReviewPatch { .. } | ReviewAll { .. } => &[
                 "transcript",
                 "translations",

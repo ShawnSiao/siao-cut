@@ -678,18 +678,19 @@ export async function mockRun(args: string[]): Promise<CoreEnvelope> {
   if (command === "transcript" && subcommand === "offset") {
     const segmentIds = args.flatMap((value, index) => value === "--segment" ? [args[index + 1]] : []);
     const delta = Number(args[args.indexOf("--delta") + 1]);
+    const selected = new Set(segmentIds);
     if (!Number.isFinite(delta) || delta === 0 || !segmentIds.length) throw new Error("批量偏移参数无效");
     for (const segment of mockProject.transcript.segments) {
-      if (segmentIds.includes(segment.id) && segment.start + delta < 0) throw new Error("偏移后字幕时间无效");
+      if (selected.has(segment.id) && segment.start + delta < 0) throw new Error("偏移后字幕时间无效");
     }
     recordMockSnapshot();
     for (const segment of mockProject.transcript.segments) {
-      if (!segmentIds.includes(segment.id)) continue;
+      if (!selected.has(segment.id)) continue;
       segment.start += delta;
       segment.end += delta;
     }
     let shifted = 0;
-    mockProject.transcript.words.forEach((word) => { if (segmentIds.includes(word.segmentId)) { word.start += delta; word.end += delta; shifted += 1; } });
+    mockProject.transcript.words.forEach((word) => { if (selected.has(word.segmentId)) { word.start += delta; word.end += delta; shifted += 1; } });
     const impact = mockStructureImpact();
     impact.wordsShifted = shifted;
     return finishMockStructureEdit("offset", segmentIds, null, [], impact);
@@ -1502,6 +1503,10 @@ export async function mockEditingRequest(request: import("./generated/core-contr
       case "split": args = ["transcript","split",id,op.segmentId,"--text-offset",String(op.textOffset),"--at",String(op.at)]; break;
       case "merge": args = ["transcript","merge",id,op.firstId,op.secondId]; break;
       case "timing": args = ["transcript","timing",id,op.segmentId,"--start",String(op.start),"--end",String(op.end)]; break;
+      case "offset_all":
+        if (p.transcript.segments.length !== op.segmentCount) return fail("editing_version_conflict", "所选字幕数量已变化，请重新选择");
+        args = ["transcript", "offset", id, ...p.transcript.segments.flatMap(({ id }) => ["--segment", id]), "--delta", String(op.delta)];
+        break;
       case "offset": args = ["transcript","offset",id,...op.segmentIds.flatMap((segmentId) => ["--segment",segmentId]),"--delta",String(op.delta)]; break;
       case "replace": args = ["transcript","replace",id,"--find",op.search,"--replace",op.replacement]; break;
       case "undo": case "redo": args = ["project",op.kind,id]; break;

@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Bot, ChevronDown, ChevronUp, CircleAlert, Clock3, Eye, Focus, ListChecks, Minus, MoveHorizontal, Pause, Play, Plus, RotateCcw, Users } from "lucide-react";
-import { tr } from "../i18n";
+import i18n, { tr } from "../i18n";
 import type { AudioRisk, Project, Segment, SpeakerTrack, TranscriptionReviewItem } from "../types";
 import { formatTime } from "../app-view-model";
+import { indexTrack, navigatorPaths } from "./timeline-window";
 
 export const TIMELINE_PREFERENCES_STORAGE_KEY = "siaocut.timelinePreferences.v1";
 const TIMELINE_PIXELS_PER_SECOND = 4.8;
 const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 3;
+const OVERSCAN_PX = 160;
+const NO_SEGMENTS: Segment[] = [];
+const NO_RISKS: AudioRisk[] = [];
 
 export type TimelineExpandedMode = "edit" | "review";
 
@@ -70,9 +74,9 @@ export function resolveTimelineDuration(project: Project, playbackDuration: numb
     playbackDuration,
     project.media.durationSeconds ?? 0,
     project.timeline.sourceDuration,
-    ...project.transcript.segments.map((segment) => segment.end),
   ].filter((value) => Number.isFinite(value) && value > 0);
-  return Math.max(0, ...candidates);
+  return project.transcript.segments.reduce((max, { end }) =>
+    Number.isFinite(end) ? Math.max(max, end) : max, Math.max(0, ...candidates));
 }
 
 export function timelinePercent(time: number, duration: number) {
@@ -172,11 +176,12 @@ export function deriveTimelineReviewMarkers(
       });
     });
 
+  const riskTrack = audioRisks.length ? indexTrack(project.transcript.segments) : null;
   audioRisks.forEach((risk) => markers.push({
     id: `audio:${risk.kind}:${risk.start}:${risk.end}`,
     source: "audio",
     tone: "warning",
-    segmentId: project.transcript.segments.find((segment) => risk.start >= segment.start && risk.start < segment.end)?.id ?? null,
+    segmentId: riskTrack?.at(risk.start)?.id ?? null,
     start: risk.start,
     end: risk.end,
     detail: risk.kind,
@@ -235,7 +240,7 @@ export function SubtitleTimelinePanel({
   project,
   speakerTrack,
   transcriptionReviews,
-  audioRisks = [],
+  audioRisks,
   waveformUrl,
   playback,
   selectedId,
@@ -272,32 +277,64 @@ export function SubtitleTimelinePanel({
 }) {
   const [preferences, setPreferences] = useState(() => parseTimelinePreferences(localStorage.getItem(TIMELINE_PREFERENCES_STORAGE_KEY)));
   const [containerWidth, setContainerWidth] = useState(960);
-  const [scrollMetrics, setScrollMetrics] = useState({ left: 0, clientWidth: 1, scrollWidth: 1 });
+  const [scrollLeft, setScrollLeft] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const overviewRef = useRef<HTMLDivElement>(null);
   const seekingRef = useRef(false);
 
-  const duration = resolveTimelineDuration(project, playback.duration);
-  const selected = project.transcript.segments.find((segment) => segment.id === selectedId) ?? null;
-  const selectedEdit = selected ? project.edits.find((edit) => edit.segmentId === selected.id && ["suggested", "proposed", "applied"].includes(edit.status)) ?? null : null;
-  const activeSegment = project.transcript.segments.find((segment) => playback.currentTime >= segment.start && playback.currentTime < segment.end) ?? null;
-  const reviewMarkers = useMemo(() => deriveTimelineReviewMarkers(project, transcriptionReviews, audioRisks), [audioRisks, project, transcriptionReviews]);
-  const speakerTurns = useMemo(() => deriveTimelineSpeakerTurns(project, speakerTrack), [project, speakerTrack]);
-  const speakerById = useMemo(() => new Map(speakerTrack?.speakers.map((speaker) => [speaker.id, speaker]) ?? []), [speakerTrack]);
-  const canvasWidth = preferences.expanded
-    ? Math.max(containerWidth, duration * TIMELINE_PIXELS_PER_SECOND * preferences.zoom)
-    : Math.max(1, containerWidth);
+  const { expanded } = preferences;
+  const segments = expanded ? project.transcript.segments : NO_SEGMENTS;
+  const duration = useMemo(() => expanded ? resolveTimelineDuration(project, playback.duration) : 0, [expanded, project, playback.duration]);
+  const track = useMemo(() => indexTrack(segments), [segments]);
+  const segmentIndex = useMemo(() => new Map(segments.map((segment, index) => [segment.id, index])), [segments]);
+  const selectedIds = useMemo(() => new Set(expanded ? selectedSegmentIds : []), [expanded, selectedSegmentIds]);
+  const editBySegment = useMemo(() => {
+    const edits = new Map<string, Project["edits"][number]>();
+    if (expanded) for (const edit of project.edits) {
+      if (!edits.has(edit.segmentId) && ["suggested", "proposed", "applied"].includes(edit.status)) edits.set(edit.segmentId, edit);
+    }
+    return edits;
+  }, [expanded, project.edits]);
+  const selectedIndex = selectedId ? segmentIndex.get(selectedId) : undefined;
+  const selected = selectedIndex === undefined ? null : segments[selectedIndex];
+  const selectedEdit = selected && editBySegment.get(selected.id);
+  const activeSegment = track.at(playback.currentTime);
+  const risks = audioRisks?.length ? audioRisks : NO_RISKS;
+  const reviewMarkers = useMemo(() => expanded ? deriveTimelineReviewMarkers(project, transcriptionReviews, risks) : [], [expanded, risks, project, transcriptionReviews]);
+  const markerTrack = useMemo(() => indexTrack(reviewMarkers), [reviewMarkers]);
+  const review = expanded && preferences.mode === "review";
+  const speakerTurns = useMemo(() => review ? [...deriveTimelineSpeakerTurns(project, speakerTrack)].sort((a, b) => a.start - b.start) : [], [review, project, speakerTrack]);
+  const turnTrack = useMemo(() => indexTrack(speakerTurns), [speakerTurns]);
+  const speakerById = useMemo(() => new Map(expanded && speakerTrack ? speakerTrack.speakers.map((speaker) => [speaker.id, speaker]) : []), [expanded, speakerTrack]);
+  const speakerBySegment = useMemo(() => new Map(expanded && speakerTrack
+    ? speakerTrack.associations.map((item) => [item.segmentId, speakerById.get(item.speakerId)]) : []), [expanded, speakerTrack, speakerById]);
+
+  const canvasWidth = Math.max(containerWidth, duration * TIMELINE_PIXELS_PER_SECOND * preferences.zoom);
+  const windowStart = (scrollLeft - OVERSCAN_PX) / canvasWidth * duration;
+  const windowEnd = (scrollLeft + containerWidth + OVERSCAN_PX) / canvasWidth * duration;
+  const [focusedSegment, setFocusedSegment] = useState<string | null>(null);
+  const windowSegments = useMemo(() => {
+    const rows = track.visible(windowStart, windowEnd);
+    const index = focusedSegment ? segmentIndex.get(focusedSegment) : undefined;
+    // Keep a keyboard user's button mounted if playback or the mouse moves the viewport.
+    if (index !== undefined && !rows.some((row) => row.index === index)) {
+      rows.push({ index, item: segments[index] });
+      rows.sort((a, b) => a.index - b.index);
+    }
+    return rows;
+  }, [track, windowStart, windowEnd, focusedSegment, segmentIndex, segments]);
+  const navigator = useMemo(() => navigatorPaths(segments, selectedIds, duration, containerWidth), [segments, selectedIds, duration, containerWidth]);
   const tickInterval = timelineTickInterval(duration, canvasWidth);
   const ticks = useMemo(() => {
     const values: number[] = [];
     if (duration <= 0)
       return values;
-    for (let time = 0; time <= duration + 0.0001; time += tickInterval)
+    const first = Math.max(0, Math.floor(windowStart / tickInterval)) * tickInterval;
+    for (let time = first; time <= Math.min(duration, windowEnd) + 0.0001; time += tickInterval)
       values.push(time);
-    if (values.at(-1)! < duration)
+    if (windowEnd >= duration && (values.at(-1) ?? -1) < duration)
       values.push(duration);
     return values;
-  }, [duration, tickInterval]);
+  }, [duration, tickInterval, windowStart, windowEnd]);
 
   useEffect(() => {
     localStorage.setItem(TIMELINE_PREFERENCES_STORAGE_KEY, JSON.stringify(preferences));
@@ -305,22 +342,18 @@ export function SubtitleTimelinePanel({
 
   useEffect(() => {
     const scroll = scrollRef.current;
+    if (!scroll) return;
     const update = () => {
-      const nextWidth = scroll?.clientWidth || overviewRef.current?.clientWidth || 960;
-      setContainerWidth(nextWidth);
-      if (scroll)
-        setScrollMetrics({ left: scroll.scrollLeft, clientWidth: Math.max(1, scroll.clientWidth), scrollWidth: Math.max(1, scroll.scrollWidth) });
+      setContainerWidth(scroll.clientWidth || 960);
+      setScrollLeft(scroll.scrollLeft);
     };
     update();
-    scroll?.addEventListener("scroll", update, { passive: true });
+    scroll.addEventListener("scroll", update, { passive: true });
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
-    if (scroll)
-      observer?.observe(scroll);
-    if (overviewRef.current)
-      observer?.observe(overviewRef.current);
+    observer?.observe(scroll);
     window.addEventListener("resize", update);
     return () => {
-      scroll?.removeEventListener("scroll", update);
+      scroll.removeEventListener("scroll", update);
       observer?.disconnect();
       window.removeEventListener("resize", update);
     };
@@ -376,27 +409,28 @@ export function SubtitleTimelinePanel({
     updatePreferences({ zoom: containerWidth / (duration * TIMELINE_PIXELS_PER_SECOND) });
   };
 
-  const segmentButtons = (compact: boolean) => project.transcript.segments.map((segment, index) => {
-    const edit = project.edits.find((candidate) => candidate.segmentId === segment.id && ["suggested", "proposed", "applied"].includes(candidate.status));
-    const association = speakerTrack?.associations.find((candidate) => candidate.segmentId === segment.id);
-    const speaker = association ? speakerById.get(association.speakerId) : null;
-    const selectedSegment = selectedSegmentIds.includes(segment.id);
+  const segmentButtons = useMemo(() => windowSegments.map(({ item: segment, index }) => {
+    const edit = editBySegment.get(segment.id);
+    const speaker = speakerBySegment.get(segment.id);
+    const selectedSegment = selectedIds.has(segment.id);
     const active = activeSegment?.id === segment.id;
     return <button
       type="button"
       data-timeline-action
-      className={`subtitle-timeline-segment${compact ? " compact" : ""}${selectedSegment ? " selected" : ""}${active ? " active" : ""}${edit ? ` ${edit.status}` : ""}`}
+      className={`subtitle-timeline-segment${selectedSegment ? " selected" : ""}${active ? " active" : ""}${edit ? ` ${edit.status}` : ""}`}
       key={segment.id}
       style={{ left: `${timelinePercent(segment.start, duration)}%`, width: `${Math.max(0, timelinePercent(segment.end, duration) - timelinePercent(segment.start, duration))}%` }}
       aria-label={tr("app.timeline.segmentLabel", { index: index + 1, start: preciseTime(segment.start), end: preciseTime(segment.end), text: segment.text })}
       title={`${speaker ? `${speaker.label} · ` : ""}${preciseTime(segment.start)} — ${preciseTime(segment.end)} · ${segment.text}`}
+      onFocus={() => setFocusedSegment(segment.id)}
+      onBlur={() => setFocusedSegment(null)}
       onClick={() => onSelectSegment(segment)}
     >
       {speaker && <i className={`speaker-color speaker-${speaker.colorIndex % 6}`}/>}
-      {!compact && <span className="subtitle-timeline-segment-time">{preciseTime(segment.start)} · {(segment.end - segment.start).toFixed(1)}s</span>}
+      <span className="subtitle-timeline-segment-time">{preciseTime(segment.start)} · {(segment.end - segment.start).toFixed(1)}s</span>
       <span>{segment.text}</span>
     </button>;
-  });
+  }), [windowSegments, editBySegment, speakerBySegment, selectedIds, activeSegment, duration, onSelectSegment, i18n.language]);
 
   const playhead = <div
     className="subtitle-timeline-playhead"
@@ -427,7 +461,7 @@ export function SubtitleTimelinePanel({
       <div className="subtitle-timeline-heading">
         <span><p className="eyebrow">{tr("app.s0387")}</p><h2>{tr("app.s0388")}</h2></span>
         <span className="subtitle-timeline-selection">
-          <strong>{selected ? tr("app.timeline.selected", { index: project.transcript.segments.indexOf(selected) + 1 }) : tr("app.timeline.noneSelected")}</strong>
+          <strong>{selectedIndex !== undefined ? tr("app.timeline.selected", { index: selectedIndex + 1 }) : tr("app.timeline.noneSelected")}</strong>
           <small>{selected ? `${preciseTime(selected.start)} — ${preciseTime(selected.end)}` : tr("app.timeline.selectHelp")}</small>
         </span>
       </div>
@@ -452,11 +486,7 @@ export function SubtitleTimelinePanel({
       </div>
     </header>
 
-    {!preferences.expanded ? <div className="subtitle-timeline-overview" ref={overviewRef} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerEnd} onPointerCancel={handlePointerEnd}>
-      {waveformUrl ? <img src={waveformUrl} alt={tr("app.s0390")}/> : <span className="subtitle-timeline-empty-waveform">{tr("app.timeline.waveformUnavailable")}</span>}
-      <div className="subtitle-timeline-segments compact">{segmentButtons(true)}</div>
-      {playhead}
-    </div> : <>
+    {expanded && <>
       <div className="subtitle-timeline-actions" aria-label={tr("app.timeline.selectionActions")}>
         <span><MoveHorizontal size={13}/>{selected ? tr("app.timeline.nudgeHelp") : tr("app.timeline.selectHelp")}</span>
         <button type="button" disabled={!selected || busy || selected.start < 0.1} onClick={() => selected && onNudgeSelected(selected.id, -0.1)}>{tr("app.timeline.nudgeEarlier")}</button>
@@ -473,18 +503,18 @@ export function SubtitleTimelinePanel({
             {waveformUrl ? <img src={waveformUrl} alt={tr("app.s0390")}/> : <span>{tr("app.timeline.waveformUnavailable")}</span>}
           </div>
           <div className="subtitle-timeline-lane-label">{tr("app.timeline.subtitlesLane")}</div>
-          <div className="subtitle-timeline-segments">{segmentButtons(false)}</div>
+          <div className="subtitle-timeline-segments">{segmentButtons}</div>
           {preferences.mode === "review" && <>
             <div className="subtitle-timeline-lane-label speakers"><Users size={12}/>{tr("app.timeline.speakersLane")}</div>
             <div className="subtitle-timeline-speakers">
-              {speakerTurns.length > 0 ? speakerTurns.map((turn) => {
+              {speakerTurns.length > 0 ? turnTrack.visible(windowStart, windowEnd).map(({ item: turn }) => {
                 const speaker = speakerById.get(turn.speakerId);
                 return <span key={turn.id} className={`speaker-${(speaker?.colorIndex ?? 0) % 6}`} style={{ left: `${timelinePercent(turn.start, duration)}%`, width: `${Math.max(0, timelinePercent(turn.end, duration) - timelinePercent(turn.start, duration))}%` }} title={`${speaker?.label ?? turn.speakerId} · ${preciseTime(turn.start)} — ${preciseTime(turn.end)}`}><i/>{speaker?.label ?? tr("app.timeline.unknownSpeaker")}</span>;
               }) : <small>{tr("app.timeline.speakersUnavailable")}</small>}
             </div>
             <div className="subtitle-timeline-lane-label review"><CircleAlert size={12}/>{tr("app.timeline.reviewLane")}</div>
             <div className="subtitle-timeline-review-markers">
-              {reviewMarkers.length > 0 ? reviewMarkers.map((marker, index) => <button
+              {reviewMarkers.length > 0 ? markerTrack.visible(windowStart, windowEnd).map(({ item: marker, index }) => <button
                 type="button"
                 data-timeline-action
                 key={marker.id}
@@ -504,11 +534,13 @@ export function SubtitleTimelinePanel({
         if (!scroll)
           return;
         const rect = event.currentTarget.getBoundingClientRect();
-        const center = (event.clientX - rect.left) / rect.width * scroll.scrollWidth;
+        const center = (event.clientX - rect.left) / rect.width * canvasWidth;
         scroll.scrollTo({ left: Math.max(0, center - scroll.clientWidth / 2), behavior: "smooth" });
       }}>
-        <div>{project.transcript.segments.map((segment) => <i key={segment.id} className={selectedSegmentIds.includes(segment.id) ? "selected" : ""} style={{ left: `${timelinePercent(segment.start, duration)}%`, width: `${Math.max(0, timelinePercent(segment.end, duration) - timelinePercent(segment.start, duration))}%` }}/>)}</div>
-        <span style={{ left: `${scrollMetrics.left / scrollMetrics.scrollWidth * 100}%`, width: `${Math.min(100, scrollMetrics.clientWidth / scrollMetrics.scrollWidth * 100)}%` }}/>
+        <div><svg viewBox={`0 0 ${containerWidth} 1`} preserveAspectRatio="none" aria-hidden="true">
+          <path d={navigator.normal}/><path d={navigator.selected} className="selected"/>
+        </svg></div>
+        <span style={{ left: `${Math.min(scrollLeft, canvasWidth - containerWidth) / canvasWidth * 100}%`, width: `${containerWidth / canvasWidth * 100}%` }}/>
       </div>
     </>}
   </section>;

@@ -354,13 +354,15 @@ function WorkbenchController() {
     }, [project, qualityFilter, search]);
     const visibleQualityIssues = project?.subtitleQuality.issues.filter((issue) => qualityFilter === "all" || issue.severity === qualityFilter) ?? [];
     const visibleQualityIssueGroups = groupSubtitleQualityIssues(visibleQualityIssues);
-    const selectedSegments = useMemo(() => project?.transcript.segments.filter((segment) => selectedSegmentIds.includes(segment.id)) ?? [], [project, selectedSegmentIds]);
-    const allVisibleSegmentsSelected = filteredSegments.length > 0 && filteredSegments.every((segment) => selectedSegmentIds.includes(segment.id));
+    const selectedIdSet = useMemo(() => new Set(selectedSegmentIds), [selectedSegmentIds]);
+    const selectedSegments = useMemo(() => project?.transcript.segments.filter((segment) => selectedIdSet.has(segment.id)) ?? [], [project?.transcript.segments, selectedIdSet]);
+    const allVisibleSegmentsSelected = useMemo(() => filteredSegments.length > 0 && filteredSegments.every((segment) => selectedIdSet.has(segment.id)), [filteredSegments, selectedIdSet]);
     const selectedScopeLabel = selectedSegments.length
         ? tr("app.s0071", { "0": selectedSegments.length, "1": formatTime(selectedSegments[0].start), "2": formatTime(selectedSegments.at(-1)!.end) }) : tr("app.s0072");
     const { structureEditMode,setStructureEditMode,structureStart,setStructureStart,structureEnd,setStructureEnd,structureTextOffset,setStructureTextOffset,structureDelta,setStructureDelta,structureBusy,setStructureBusy,structureError,setStructureError,firstSelectedIndex,secondSelectedIndex,mergeCandidatesAdjacent,splitTextOffset,splitCharacters,splitLeftText,splitRightText,splitInputsValid,timingStart,timingEnd,timingInputsValid,timingChanged,structureSubmitDisabled,openStructureEdit,splitSegmentFromEditor,mergePreviousFromEditor,applyStructureEdit,nudgeTimelineSegment } = useStructureEditing({project,selectedSegments,editing:editing.session,setSelectedId,setSelectedSegmentIds,setSelectionAnchorId,setNotice,withBusy:(label,action)=>withBusy(label,action),onSaveField:(segment,text)=>editSegment(segment,text),onApplied:async(result)=>{const nextProject=result.project;            setProject(nextProject);
             updateProjectSummary(nextProject);
-            const nextSelection = result.affectedSegmentIds.filter((id) => nextProject.transcript.segments.some((segment) => segment.id === id));
+            const remainingIds = new Set(nextProject.transcript.segments.map(segment => segment.id));
+            const nextSelection = result.affectedSegmentIds.filter(id => remainingIds.has(id));
             setSelectedSegmentIds(nextSelection);
             setSelectedId(nextSelection[0] ?? nextProject.transcript.segments[0]?.id ?? null);
             setSelectionAnchorId(nextSelection[0] ?? null);
@@ -558,7 +560,7 @@ function WorkbenchController() {
         });
         return () => window.cancelAnimationFrame(frame);
     }, [drawerTab, reviewFocusDetailId]);
-    const selectSegment = (segment: Segment) => {
+    const selectSegment = useCallback((segment: Segment) => {
         transcriptNavigation.locate(segment.id);
         setSelectedId(segment.id);
         setSelectedSegmentIds([segment.id]);
@@ -566,7 +568,7 @@ function WorkbenchController() {
         setWordRange((current) => current?.segmentId === segment.id ? current : null);
         if (videoRef.current)
             videoRef.current.currentTime = segment.start;
-    };
+    }, [transcriptNavigation.locate, videoRef]);
     const selectSegmentInWorkbench = (segment: Segment, mode: SegmentSelectionMode) => {
         if (!project || mode === "replace") {
             selectSegment(segment);
@@ -584,7 +586,7 @@ function WorkbenchController() {
             setSelectedId(segment.id);
         }
         else {
-            const alreadySelected = selectedSegmentIds.includes(segment.id);
+            const alreadySelected = selectedIdSet.has(segment.id);
             if (alreadySelected && selectedSegmentIds.length > 1) {
                 const next = selectedSegmentIds.filter((id) => id !== segment.id);
                 setSelectedSegmentIds(next);
@@ -1116,7 +1118,7 @@ function WorkbenchController() {
                 </section>
                 <VirtualTranscript listRef={transcriptNavigation.listRef} label={tr("app.s0365")} segments={filteredSegments}
                   empty={<p className="empty-list">{project.transcript.segments.length ? tr("app.s0366") : tr("app.s0367")}</p>}
-                  renderRow={(segment) => { const association = associationBySegment.get(segment.id); return <SegmentRow playbackActive={segment.id === transcriptNavigation.playbackSegmentId} editingSession={editing.session} projectId={project.id} key={segment.id} segment={segment} speaker={association ? speakerById.get(association.speakerId) : undefined} speakerManual={association?.source === "manual"} selected={selectedSegmentIds.includes(segment.id)} active={segment.id === selectedId} translation={translation?.[1]} translationLanguage={translation?.[0]} onSelect={(mode) => selectSegmentInWorkbench(segment, mode)} onSave={(text) => editSegment(segment, text)} onSaveTranslation={(text) => editTranslationSegment(segment, text)} onSplitAt={(text, offset) => void splitSegmentFromEditor(segment, text, offset)} onMergePrevious={(text) => void mergePreviousFromEditor(segment, text)}/>; }} />
+                  renderRow={(segment) => { const association = associationBySegment.get(segment.id); return <SegmentRow playbackActive={segment.id === transcriptNavigation.playbackSegmentId} editingSession={editing.session} projectId={project.id} key={segment.id} segment={segment} speaker={association ? speakerById.get(association.speakerId) : undefined} speakerManual={association?.source === "manual"} selected={selectedIdSet.has(segment.id)} active={segment.id === selectedId} translation={translation?.[1]} translationLanguage={translation?.[0]} onSelect={(mode) => selectSegmentInWorkbench(segment, mode)} onSave={(text) => editSegment(segment, text)} onSaveTranslation={(text) => editTranslationSegment(segment, text)} onSplitAt={(text, offset) => void splitSegmentFromEditor(segment, text, offset)} onMergePrevious={(text) => void mergePreviousFromEditor(segment, text)}/>; }} />
               </article>
 
 	            </section>

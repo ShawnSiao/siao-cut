@@ -621,7 +621,7 @@ describe("SiaoCut review workbench", () => {
     render(<App />);
     expect(await screen.findByRole("heading", { name: "发布口播 · 草稿" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "字幕文稿" })).toBeInTheDocument();
-    expect(screen.getByText("字幕时间轴")).toBeInTheDocument();
+    expect(await screen.findByText("字幕时间轴")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "展开时间线" }));
     expect(screen.getByRole("button", { name: "精细编辑" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("slider", { name: "缩放比例" })).toHaveValue("160");

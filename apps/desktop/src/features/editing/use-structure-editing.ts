@@ -148,7 +148,9 @@ export function useStructureEditing({ project, selectedSegments, editing, setSel
         const delta = Number(structureDelta);
         if (!Number.isFinite(delta) || delta === 0)
           throw new Error(tr("app.s0161"));
-        request = editing.mutate(project.id, { kind: "offset", segmentIds: selectedSegments.map((segment) => segment.id), delta });
+        request = editing.mutate(project.id, selectedSegments.length === project.transcript.segments.length
+          ? { kind: "offset_all", segmentCount: selectedSegments.length, delta }
+          : { kind: "offset", segmentIds: selectedSegments.map((segment) => segment.id), delta });
       }
       const envelope = await request;
       if (!envelope.structureEdit?.project)

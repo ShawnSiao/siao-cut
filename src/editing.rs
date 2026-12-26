@@ -148,6 +148,19 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
             start,
             end,
         } => json!({"structureEdit": subtitles::adjust_timing(&mut tx,id,segment_id,*start,*end)?}),
+        ProjectOperation::OffsetAll {
+            segment_count,
+            delta,
+        } => {
+            let ids = tx
+                .prepare("SELECT id FROM segments WHERE project_id=?1")?
+                .query_map([id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if ids.len() != *segment_count as usize {
+                bail!("editing_version_conflict: 所选字幕数量已变化，请重新选择")
+            }
+            json!({"structureEdit": subtitles::offset(&mut tx,id,&ids,*delta)?})
+        }
         ProjectOperation::Offset { segment_ids, delta } => {
             json!({"structureEdit": subtitles::offset(&mut tx,id,segment_ids,*delta)?})
         }
