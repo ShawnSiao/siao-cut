@@ -416,45 +416,5 @@ fn unchanged_source_preserves_version_translation_cut_and_newer_drafts() {
     );
 }
 
-#[test]
-fn offset_all_checks_the_selected_version_and_count_and_undoes_in_one_step() {
-    let temp = tempdir().unwrap();
-    let mut db = db::open_at(&temp.path().join("test.db")).unwrap();
-    let edit = fixture(&mut db, &temp.path().join("audio.wav"));
-    let id = &edit.draft.project_id;
-    let mut request = ProjectMutation {
-        project_id: id.clone(),
-        mutation_id: "shift-selection".into(),
-        expected_version_id: edit.expected_version_id,
-        operation: ProjectOperation::OffsetAll {
-            segment_count: 2,
-            delta: 0.125,
-        },
-    };
-    assert!(
-        mutate(&mut db, &request)
-            .unwrap_err()
-            .to_string()
-            .contains("editing_version_conflict")
-    );
-    project::add_segment(&mut db, id, 2.0, 3.0, "second".into(), None).unwrap();
-    assert!(
-        mutate(&mut db, &request)
-            .unwrap_err()
-            .to_string()
-            .contains("editing_version_conflict")
-    );
-    request.expected_version_id = project::current_version_id(&db, id).unwrap();
-    let receipt = mutate(&mut db, &request).unwrap();
-    assert_eq!(receipt, mutate(&mut db, &request).unwrap());
-    let starts = |db: &rusqlite::Connection| {
-        project::select_segments(db, id)
-            .unwrap()
-            .into_iter()
-            .map(|s| s.start)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(starts(&db), [0.125, 2.125]);
-    project::undo(&mut db, id).unwrap();
-    assert_eq!(starts(&db), [0.0, 2.0]);
-}
+#[path = "editing_offset_tests.rs"]
+mod offset;

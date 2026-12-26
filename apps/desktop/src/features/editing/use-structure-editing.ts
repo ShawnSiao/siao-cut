@@ -148,9 +148,20 @@ export function useStructureEditing({ project, selectedSegments, editing, setSel
         const delta = Number(structureDelta);
         if (!Number.isFinite(delta) || delta === 0)
           throw new Error(tr("app.s0161"));
-        request = editing.mutate(project.id, selectedSegments.length === project.transcript.segments.length
-          ? { kind: "offset_all", segmentCount: selectedSegments.length, delta }
-          : { kind: "offset", segmentIds: selectedSegments.map((segment) => segment.id), delta });
+        const segments = project.transcript.segments;
+        if (selectedSegments.length === segments.length) {
+          request = editing.mutate(project.id, { kind: "offset_all", segmentCount: segments.length, delta });
+        } else if (selectedSegments.length > 3000) {
+          const selected = new Set(selectedSegments.map(segment => segment.id));
+          // Pack 32 rows per unsigned word so a large filtered selection fits the 64 KiB request.
+          const mask = new Uint32Array(Math.ceil(segments.length / 32));
+          segments.forEach((segment, i) => {
+            if (selected.has(segment.id)) mask[i >>> 5] |= 1 << (i % 32);
+          });
+          request = editing.mutate(project.id, { kind: "offset_selection", segmentCount: segments.length, mask: Array.from(mask), delta });
+        } else {
+          request = editing.mutate(project.id, { kind: "offset", segmentIds: selectedSegments.map(segment => segment.id), delta });
+        }
       }
       const envelope = await request;
       if (!envelope.structureEdit?.project)

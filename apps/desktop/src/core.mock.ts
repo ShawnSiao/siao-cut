@@ -1503,12 +1503,21 @@ export async function mockEditingRequest(request: import("./generated/core-contr
       case "split": args = ["transcript","split",id,op.segmentId,"--text-offset",String(op.textOffset),"--at",String(op.at)]; break;
       case "merge": args = ["transcript","merge",id,op.firstId,op.secondId]; break;
       case "timing": args = ["transcript","timing",id,op.segmentId,"--start",String(op.start),"--end",String(op.end)]; break;
+      case "offset_selection": {
+        if (p.transcript.segments.length !== op.segmentCount) return fail("editing_version_conflict", "字幕列表已变化，请重新选择");
+        const tail = op.segmentCount % 32;
+        if (op.mask.length !== Math.ceil(op.segmentCount / 32) || !op.mask.some(Boolean) || (tail && op.mask[op.mask.length - 1] >>> tail)) return fail("invalid_request", "字幕选区无效");
+        const picked = p.transcript.segments.filter((_, i) => op.mask[i >>> 5] & (1 << (i % 32)));
+        args = ["transcript", "offset", id, ...picked.flatMap(s => ["--segment", s.id]), "--delta", String(op.delta)];
+        break;
+      }
       case "offset_all":
         if (p.transcript.segments.length !== op.segmentCount) return fail("editing_version_conflict", "所选字幕数量已变化，请重新选择");
         args = ["transcript", "offset", id, ...p.transcript.segments.flatMap(({ id }) => ["--segment", id]), "--delta", String(op.delta)];
         break;
       case "offset": args = ["transcript","offset",id,...op.segmentIds.flatMap((segmentId) => ["--segment",segmentId]),"--delta",String(op.delta)]; break;
       case "replace": args = ["transcript","replace",id,"--find",op.search,"--replace",op.replacement]; break;
+      case "move_history": args = ["project", op.undo ? "undo" : "redo", id]; break;
       case "undo": case "redo": args = ["project",op.kind,id]; break;
       case "restore": args = ["project","restore",id,op.versionId]; break;
       case "canvas": args = ["canvas","set",id,"--aspect-ratio",op.aspectRatio,"--framing",op.framing]; break;
@@ -1519,6 +1528,7 @@ export async function mockEditingRequest(request: import("./generated/core-contr
     }
     const response = await mockRun(args);
     if (response.status === "error") return response;
+    if (op.kind === "move_history") delete response.project;
     response.versionId = mockProject.history.currentVersionId; response.mutationId = m.mutationId;
     previewMutationReceipts.set(m.mutationId, { request: JSON.stringify(m), response: structuredClone(response) });
     return response;

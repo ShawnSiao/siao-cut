@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashSet;
 
 const TIME_EPSILON: f64 = 0.000_001;
 
@@ -58,8 +58,8 @@ fn segment_by_id(segments: &[Segment], segment_id: &str) -> Result<Segment> {
         .ok_or_else(|| anyhow!("subtitle_segment_not_found: 字幕段不存在：{segment_id}"))
 }
 
-fn assert_media_bound(project: &Project, end: f64) -> Result<()> {
-    if let Some(duration) = project.media.duration_seconds
+fn assert_media_bound(duration: Option<f64>, end: f64) -> Result<()> {
+    if let Some(duration) = duration
         && duration.is_finite()
         && end > duration + TIME_EPSILON
     {
@@ -401,7 +401,7 @@ pub fn adjust_timing(
     let segment = segment_by_id(&loaded.transcript.segments, segment_id)?;
     project::assert_segment(start, end, &segment.text)
         .map_err(|_| anyhow!("subtitle_time_invalid: 字幕时间必须有限、非负且结束晚于开始"))?;
-    assert_media_bound(&loaded, end)?;
+    assert_media_bound(loaded.media.duration_seconds, end)?;
     if (segment.start - start).abs() <= TIME_EPSILON && (segment.end - end).abs() <= TIME_EPSILON {
         bail!("subtitle_timing_unchanged: 字幕时间没有变化")
     }
@@ -447,61 +447,81 @@ pub fn offset(
     if !delta_seconds.is_finite() || delta_seconds.abs() <= TIME_EPSILON {
         bail!("subtitle_offset_invalid: 批量偏移必须是非零有限秒数")
     }
-    let requested = segment_ids.iter().cloned().collect::<BTreeSet<_>>();
+    let requested = segment_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
     if requested.is_empty() {
         bail!("subtitle_offset_empty: 批量偏移至少需要一个字幕段")
     }
-    let loaded = project::load(db, project_id)?;
-    let by_id = loaded
-        .transcript
-        .segments
-        .iter()
-        .map(|segment| (segment.id.clone(), segment))
-        .collect::<HashMap<_, _>>();
-    for segment_id in &requested {
-        let segment = by_id
-            .get(segment_id)
-            .ok_or_else(|| anyhow!("subtitle_segment_not_found: 字幕段不存在：{segment_id}"))?;
+    let tx = crate::write_transaction::WriteTransaction::begin(db)?;
+    let duration = tx.query_row(
+        "SELECT duration_seconds FROM media WHERE project_id=?1",
+        [project_id],
+        |row| row.get(0),
+    )?;
+    let mut ordered_ids = Vec::with_capacity(requested.len());
+    for segment in project::select_segments(&tx, project_id)? {
+        if !requested.contains(segment.id.as_str()) {
+            continue;
+        }
         let start = segment.start + delta_seconds;
         let end = segment.end + delta_seconds;
         project::assert_segment(start, end, &segment.text)
             .map_err(|_| anyhow!("subtitle_offset_out_of_bounds: 偏移后字幕时间无效"))?;
-        assert_media_bound(&loaded, end)
+        assert_media_bound(duration, end)
             .map_err(|_| anyhow!("subtitle_offset_out_of_bounds: 偏移后字幕超过原片范围"))?;
+        ordered_ids.push(segment.id);
     }
-    for word in &loaded.transcript.words {
-        let shifted_start = word.start + delta_seconds;
-        let shifted_end = word.end + delta_seconds;
-        if requested.contains(&word.segment_id)
-            && (!shifted_start.is_finite()
-                || !shifted_end.is_finite()
-                || shifted_start < 0.0
-                || shifted_end <= shifted_start)
-        {
-            bail!("subtitle_offset_word_out_of_bounds: 偏移后词级时间无效")
+    if ordered_ids.len() != requested.len() {
+        bail!("subtitle_segment_not_found: 所选字幕段不存在")
+    }
+    // One bound set per statement avoids re-scanning dependent tables for every segment.
+    let ids = serde_json::to_string(&ordered_ids)?;
+    {
+        let mut query = tx.prepare(
+            "SELECT start_seconds+?3,end_seconds+?3 FROM words
+             WHERE project_id=?1 AND segment_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let mut words = query.query(params![project_id, &ids, delta_seconds])?;
+        while let Some(row) = words.next()? {
+            let start: f64 = row.get(0)?;
+            let end: f64 = row.get(1)?;
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+                bail!("subtitle_offset_word_out_of_bounds: 偏移后词级时间无效")
+            }
         }
     }
-    let ordered_ids = loaded
-        .transcript
-        .segments
-        .iter()
-        .filter(|segment| requested.contains(&segment.id))
-        .map(|segment| segment.id.clone())
-        .collect::<Vec<_>>();
-    let mut impact = StructureImpact::default();
-    let tx = crate::write_transaction::WriteTransaction::begin(db)?;
-    for segment_id in &ordered_ids {
-        invalidate_edits(&tx, project_id, &[segment_id], &mut impact)?;
-        remove_automatic_speaker_association(&tx, project_id, segment_id, &mut impact)?;
-        tx.execute(
-            "UPDATE segments SET start_seconds=start_seconds+?3,end_seconds=end_seconds+?3 WHERE project_id=?1 AND id=?2",
-            params![project_id, segment_id, delta_seconds],
-        )?;
-        impact.words_shifted += tx.execute(
-            "UPDATE words SET start_seconds=start_seconds+?3,end_seconds=end_seconds+?3 WHERE project_id=?1 AND segment_id=?2",
-            params![project_id, segment_id, delta_seconds],
-        )?;
-    }
+    let impact = StructureImpact {
+        word_cuts_invalidated: tx.execute(
+            "DELETE FROM word_range_cuts WHERE edit_id IN (
+                SELECT id FROM edits WHERE project_id=?1 AND segment_id IN (SELECT value FROM json_each(?2))
+            )",
+            params![project_id, &ids],
+        )?,
+        edits_restored: tx.execute(
+            "UPDATE edits SET status='restored'
+             WHERE project_id=?1 AND status IN ('proposed','applied')
+             AND segment_id IN (SELECT value FROM json_each(?2))",
+            params![project_id, &ids],
+        )?,
+        speaker_associations_removed: tx.execute(
+            "DELETE FROM segment_speakers WHERE project_id=?1 AND source!='manual'
+             AND segment_id IN (SELECT value FROM json_each(?2))",
+            params![project_id, &ids],
+        )?,
+        words_shifted: tx.execute(
+            "UPDATE words SET start_seconds=start_seconds+?3,end_seconds=end_seconds+?3
+             WHERE project_id=?1 AND segment_id IN (SELECT value FROM json_each(?2))",
+            params![project_id, &ids, delta_seconds],
+        )?,
+        ..Default::default()
+    };
+    tx.execute(
+        "UPDATE segments SET start_seconds=start_seconds+?3,end_seconds=end_seconds+?3
+         WHERE project_id=?1 AND id IN (SELECT value FROM json_each(?2))",
+        params![project_id, &ids, delta_seconds],
+    )?;
     let reason = format!("批量偏移字幕 {delta_seconds:+.3} 秒");
     project::snapshot_in_transaction(&tx, project_id, &reason)?;
     tx.commit()?;
@@ -808,6 +828,22 @@ mod tests {
         let redone = project::redo(&mut offset_fixture.db, &offset_fixture.project_id).unwrap();
         assert_eq!(redone.transcript.segments[0].start, 1.0);
         assert_files_unchanged(&offset_fixture);
+    }
+
+    #[test]
+    fn offset_rolls_back_dependent_changes_if_a_segment_write_fails() {
+        let mut f = fixture();
+        let before = project::load(&f.db, &f.project_id).unwrap();
+        let association_before = association(&f.db, &f.project_id, "s1");
+        f.db.execute_batch(
+            "CREATE TRIGGER reject_offset BEFORE UPDATE ON segments WHEN OLD.id='s2'
+             BEGIN SELECT RAISE(ABORT, 'offset unavailable'); END;",
+        )
+        .unwrap();
+        let error = offset(&mut f.db, &f.project_id, &["s2".into(), "s1".into()], 1.0).unwrap_err();
+        assert!(error.to_string().contains("offset unavailable"));
+        assert_eq!(project::load(&f.db, &f.project_id).unwrap(), before);
+        assert_eq!(association(&f.db, &f.project_id, "s1"), association_before);
     }
 
     #[test]

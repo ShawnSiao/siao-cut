@@ -3,6 +3,9 @@ use crate::{project, translation, util::now};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+#[path = "editing_receipts.rs"]
+mod receipts;
+
 pub use crate::editing_contract::{
     Draft, EditReceipt, EditingRequest, ProjectMutation, ProjectOperation, SaveEdit,
 };
@@ -26,7 +29,7 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
         if old != raw {
             bail!("editing_mutation_reused: 保存标识已经用于其他内容")
         }
-        return Ok(serde_json::from_str(&response)?);
+        return receipts::decode(&tx, &response);
     }
     let id = &request.project_id;
     if project::current_version_id(&tx, id)? != request.expected_version_id {
@@ -148,6 +151,30 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
             start,
             end,
         } => json!({"structureEdit": subtitles::adjust_timing(&mut tx,id,segment_id,*start,*end)?}),
+        ProjectOperation::OffsetSelection {
+            mask,
+            segment_count,
+            delta,
+        } => {
+            let ordered = project::select_segments(&tx, id)?;
+            if ordered.len() != *segment_count as usize || request.expected_version_id.is_none() {
+                bail!("editing_version_conflict: 字幕列表已变化，请重新选择")
+            }
+            let tail = ordered.len() % 32;
+            if mask.len() != ordered.len().div_ceil(32)
+                || mask.iter().all(|word| *word == 0)
+                || (tail != 0 && mask.last().is_some_and(|word| word >> tail != 0))
+            {
+                bail!("invalid_request: 字幕选区无效")
+            }
+            let ids = ordered
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| mask[i / 32] & (1 << (i % 32)) != 0)
+                .map(|(_, segment)| segment.id)
+                .collect::<Vec<_>>();
+            json!({"structureEdit": subtitles::offset(&mut tx,id,&ids,*delta)?})
+        }
         ProjectOperation::OffsetAll {
             segment_count,
             delta,
@@ -170,6 +197,11 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
         } => {
             let (project, count) = project::replace_all(&mut tx, id, search, replacement)?;
             json!({"project":project,"changedSegments":count})
+        }
+        // Desktop refreshes the workspace after navigation. Only persist the acknowledgment.
+        ProjectOperation::MoveHistory { undo } => {
+            project::move_history(&mut tx, id, *undo)?;
+            json!({})
         }
         ProjectOperation::Undo => json!({"project":project::undo(&mut tx,id)?}),
         ProjectOperation::Redo => json!({"project":project::redo(&mut tx,id)?}),
@@ -206,7 +238,7 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
     result["projectId"] = json!(id);
     result["mutationId"] = json!(request.mutation_id);
     result["versionId"] = json!(project::current_version_id(&tx, id)?);
-    tx.execute("INSERT INTO editing_receipts(project_id,mutation_id,request_json,response_json) VALUES(?1,?2,?3,?4)", params![id,request.mutation_id,raw,serde_json::to_string(&result)?])?;
+    tx.execute("INSERT INTO editing_receipts(project_id,mutation_id,request_json,response_json) VALUES(?1,?2,?3,?4)", params![id,request.mutation_id,raw,receipts::encode(&tx, &result)?])?;
     tx.commit()?;
     Ok(result)
 }
