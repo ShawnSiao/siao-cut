@@ -449,12 +449,12 @@ export type ProjectMutation = { projectId: string, mutationId: string, expectedV
 export type EditingRequest = { "action": "mutate", mutation: ProjectMutation, } | { "action": "journal", draft: Draft, } | { "action": "list", projectId: string, } | { "action": "discard", draft: Draft, } | { "action": "save", edit: SaveEdit, };
 export type ExecutionTarget = { "kind": "codex" } | { "kind": "api", service_config_id: string, service_revision: number, network_revision: number, model_id: string, };
 export type AiSendSpec = { projectId: string, expectedVersionId: string, kind: string, language: string | null, instructionLocale: string, taskId: string | null, target: ExecutionTarget, };
-export type AiSendPreview = { approvalId: string, payloadHash: string, spec: AiSendSpec, receiver: string, endpoint: string | null, model: string | null, receiverVerified: boolean, configurationRevision: string, segmentCount: number, characterCount: number, startTime: number, endTime: number,
+export type AiSendPreview = { approvalId: string, payloadHash: string, spec: AiSendSpec, receiver: string, endpoint: string | null, model: string | null, receiverVerified: boolean, configurationRevision: string, batchCount: number, reusedBatchCount: number, reuseFromRun: string | null, segmentCount: number, characterCount: number, startTime: number, endTime: number,
 /**
  * Canonical JSON of the exact text task, including glossary/context and constraints.
  */
 payloadJson: string, };
-export type AiApprovalRequest = { "action": "preview", spec: AiSendSpec, } | { "action": "execute", approvalId: string, };
+export type AiApprovalRequest = { "action": "preview", spec: AiSendSpec, } | { "action": "execute", approvalId: string, maxNewBatches?: number, };
 export type TranscriptionCommand = { "action": "start_multispeaker", mutationId: string, projectId: string, expectedVersionId: string, language: string, prompt: string | null, hotwords: Array<string>, } | { "action": "start", mutationId: string, projectId: string, expectedVersionId: string, modelPath: string, language: string, } | { "action": "list", projectId: string | null, } | { "action": "get", jobId: string, } | { "action": "preview", jobId: string, offset: number, } | { "action": "cancel", jobId: string, } | { "action": "retry", mutationId: string, jobId: string, } | { "action": "apply", mutationId: string, jobId: string, expectedVersionId: string, } | { "action": "discard", mutationId: string, jobId: string, };
 export type JobSummary = { jobId: string, projectId: string, kind: string, status: string, stage: string, progress: number | null, attempt: number, result: string | null, errorCode: string | null, error: string | null, availableActions: Array<string>, };
 export type CoreCanvasAspectRatio = "source" | "9:16";

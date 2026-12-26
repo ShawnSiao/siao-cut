@@ -72,7 +72,7 @@ pub fn generate(
     let output_text = payload
         .pointer("/candidates/0/content/parts/0/text")
         .and_then(Value::as_str)
-        .ok_or(AiError::InvalidResponse)?
+        .ok_or_else(|| ProviderFailure::invalid_generation(&payload, request_id.clone()))?
         .to_owned();
     Ok(ProviderOutput {
         output_text,

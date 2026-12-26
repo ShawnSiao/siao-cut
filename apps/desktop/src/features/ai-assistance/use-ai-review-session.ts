@@ -98,14 +98,14 @@ export function useAiReviewSession({ project, mediaUrl, subtitleLanguage, uiLoca
       speaker_names: tr("app.workflow.created.speakerNames"),
     }[agentWorkflowKind]);
   });
-  const startAiAssistance = async (target: AiExecutionSelection, approvalId?: string) => {
+  const startAiAssistance = async (target: AiExecutionSelection, approvalId?: string, maxNewBatches?: number) => {
     if (!project) return;
     assertAgentWorkflowReady();
     if (target.kind === "copy_prompt") {
       const workflow = aiApprovalTaskId ? { taskId: aiApprovalTaskId } : await editing.mutate(project.id, { kind: "create_workflow", workflowKind: agentWorkflowKind, locale: uiLocale, language: agentWorkflowKind === "translate" ? subtitleLanguage : null });
       if (!workflow.taskId) throw new Error(tr("app.creator.agent.taskMissing"));
       await refreshProject(project.id);
-    await refreshReview(project.id, setProject);
+      await refreshReview(project.id, setProject);
       agentHandoffReturnFocusRef.current = agentButtonRef.current;
       setAgentHandoffTaskId(workflow.taskId); setAgentHandoffReady(true); setAgentHandoffCopied(false);
       setShowAgentHandoff(true); setShowAiExecutionConfirm(false);
@@ -113,7 +113,7 @@ export function useAiReviewSession({ project, mediaUrl, subtitleLanguage, uiLoca
       return;
     }
     if (!approvalId) throw new Error("请先核对实际发送预检。");
-    const envelope = await aiApprovalClient.execute(approvalId);
+    const envelope = await aiApprovalClient.execute(approvalId, maxNewBatches);
     if (!envelope.agentRun) throw new Error(tr("app.creator.agent.runMissing"));
     setAgentRun(envelope.agentRun); setShowAiExecutionConfirm(false);
     onReview(); setNotice(["queued", "running"].includes(envelope.agentRun.status) ? tr("app.creator.agent.started") : `已找到本次运行：${envelope.agentRun.errorMessage ?? envelope.agentRun.status}`);

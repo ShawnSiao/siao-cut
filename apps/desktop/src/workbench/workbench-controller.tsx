@@ -1,3 +1,4 @@
+import { AgentUsage } from "../features/ai-assistance/AgentUsage";
 import { TaskRecords } from "../features/ai-assistance/TaskRecords";
 import { TranscriptionStatus } from "../features/background-tasks/TranscriptionStatus";
 import { Bot,Check,ChevronDown,ChevronRight,ChevronUp,CircleAlert,Clock3,Copy,Cpu,Download,FileText,FileVideo2,FolderOpen,FolderPlus,Headphones,History,Link2,ListChecks,LoaderCircle,MoreHorizontal,MoveHorizontal,Play,Redo2,RefreshCw,RotateCcw,Scissors,Search,Settings2,ShieldCheck,Sparkles,Trash2,Undo2,Users,X } from "lucide-react";
@@ -209,6 +210,11 @@ function WorkbenchController() {
         drawerTab, selectedId, selectedSegmentIds, playerExpanded, setDrawerTab, setSelectedId, setSelectedSegmentIds,
         setSelectionAnchorId, setPlayerExpanded, setShowExportPanel, setError,
     });
+    const [usageByTask, setUsageByTask] = useState(() => new Map<string, unknown>());
+    useEffect(() => {
+        if (!agentRun?.usage || ["running", "queued", "submitting"].includes(agentRun.status)) return;
+        setUsageByTask(previous => previous.get(agentRun.taskId) === agentRun.usage ? previous : new Map(previous).set(agentRun.taskId, agentRun.usage));
+    }, [agentRun]);
     const resetProjectScopedState = useCallback((next: Project | null = null) => {
         videoRef.current?.pause();
         setPlayback({ playing: false, currentTime: 0, duration: next?.media.durationSeconds ?? 0 });
@@ -225,6 +231,7 @@ function WorkbenchController() {
         setTranscriptionJob(null);
         setTranscriptionReviews([]);
         setAgentRun(null);
+        setUsageByTask(new Map());
         setTaskActions({});
         setWordRange(null);
         setCutPreview(null);
@@ -255,8 +262,10 @@ function WorkbenchController() {
                     refreshSpeakerTrack(next.id, sequence), refreshTranscription(next.id, sequence),
                     agentReviewClient.listAgentRuns(next.id).catch(() => null),
                 ]);
-                if (activeProjectIdRef.current === next.id && isCurrentProjectLoad(next.id, sequence))
+                if (activeProjectIdRef.current === next.id && isCurrentProjectLoad(next.id, sequence)) {
+                    setUsageByTask(new Map(runs?.agentRuns?.map(run => [run.taskId, run.usage])));
                     setAgentRun(runs?.agentRuns?.[0] ?? null);
+                }
             },
         },
     );
@@ -985,7 +994,7 @@ function WorkbenchController() {
         <header className="topbar">
           <div className="topbar-heading"><p className="eyebrow">{tr("app.s0247")}</p><h1 title={project?.title}>{project?.title ?? tr("app.s0248")}</h1><EditingStatus session={editing.session} projectId={project?.id} closeError={editing.closeError} onCancelClose={editing.clearCloseError} onCloseWithDrafts={editing.closeWithDrafts}/></div>
 	          <div className="command-bar creator-command-bar" aria-label={tr("app.s0249")}>
-	            {project && <TaskRecords key={project.id} projectId={project.id} tasks={project.tasks} onRetry={(id) => { if (id === agentRun?.taskId) void resumeCodexAgent(); else void updateTask(id, "retry"); }} pending={taskActions} english={uiLocale === "en-US"}/>}<StatusBadge tone={humanStateTone}>{humanState}</StatusBadge><Suspense fallback={null}><WorkbenchTaskMenu error={transcriptionTasks.error} onRefresh={transcriptionTasks.refresh} inputs={workbenchActivityInputs} actionsFor={activityActionsFor}/></Suspense>
+	            {project && <TaskRecords key={project.id} projectId={project.id} usageByTask={usageByTask} currentRun={agentRun} tasks={project.tasks} onRetry={(id) => { if (id === agentRun?.taskId) void resumeCodexAgent(); else void updateTask(id, "retry"); }} pending={taskActions} english={uiLocale === "en-US"}/>}<StatusBadge tone={humanStateTone}>{humanState}</StatusBadge><Suspense fallback={null}><WorkbenchTaskMenu error={transcriptionTasks.error} onRefresh={transcriptionTasks.refresh} inputs={workbenchActivityInputs} actionsFor={activityActionsFor}/></Suspense>
 	            <div className="command-history" aria-label={tr("app.s0250")}>
 	              <IconButton label={tr("app.s0251")} shortcut="Ctrl+Z" disabled={!project?.history.canUndo || Boolean(busy)} onClick={() => navigateHistory("undo")}><Undo2 size={15}/></IconButton>
 	              <IconButton label={tr("app.s0252")} shortcut="Ctrl+Shift+Z" disabled={!project?.history.canRedo || Boolean(busy)} onClick={() => navigateHistory("redo")}><Redo2 size={15}/></IconButton>
@@ -1042,7 +1051,7 @@ function WorkbenchController() {
 	                          <button className="button quiet" disabled={agentRunActive || Boolean(busy)} onClick={saveGlossary}>{tr("app.creator.glossary.save")}</button>
 	                        </div>
 	                      </>}
-	                      {agentRun && <div className={`creator-agent-run ${agentRun.status}`} role="status"><span><strong>{tr(`app.creator.agent.status.${agentRun.status}` as Parameters<typeof tr>[0])}</strong><small>{tr("app.creator.agent.batch", { current: agentRun.currentBatch, total: agentRun.batchCount })}</small></span><progress max={1} value={agentRun.progress}/>{["queued", "running", "submitting"].includes(agentRun.status) ? <button onClick={() => void cancelCodexAgent()}>{tr("app.creator.agent.cancel")}</button> : ["failed", "interrupted", "cancelled"].includes(agentRun.status) ? <button onClick={() => void resumeCodexAgent()}><RefreshCw size={12}/>{tr("app.creator.agent.resume")}</button> : null}{agentRun.errorMessage && <JobFailureDetails context="agent" status={agentRun.status} errorCode={agentRun.errorCode} errorMessage={agentRun.errorMessage}/>}</div>}
+	                      {agentRun && <div className={`creator-agent-run ${agentRun.status}`} role="status"><span><strong>{tr(`app.creator.agent.status.${agentRun.status}` as Parameters<typeof tr>[0])}</strong><small>{tr("app.creator.agent.batch", { current: agentRun.currentBatch, total: agentRun.batchCount })}</small><AgentUsage usage={agentRun.usage} english={uiLocale === "en-US"} /></span><progress max={1} value={agentRun.progress}/>{["queued", "running", "submitting"].includes(agentRun.status) ? <button onClick={() => void cancelCodexAgent()}>{tr("app.creator.agent.cancel")}</button> : ["failed", "interrupted", "cancelled"].includes(agentRun.status) ? <button onClick={() => void resumeCodexAgent()}><RefreshCw size={12}/>{tr("app.creator.agent.resume")}</button> : null}{agentRun.errorMessage && <JobFailureDetails context="agent" status={agentRun.status} errorCode={agentRun.errorCode} errorMessage={agentRun.errorMessage}/>}</div>}
                       <div className="creator-agent-actions"><Button ref={agentButtonRef} variant="agent" disabled={!capabilities.canCreateAgentTask || agentRunActive || Boolean(busy) || (agentWorkflowKind === "speaker_names" && speakerTrack?.status !== "ready")} title={agentCapabilityTitle} onClick={() => { agentHandoffReturnFocusRef.current = agentButtonRef.current; void editing.session.flush(project!.id).then(() => { setAiApprovalTaskId(null); setShowAiExecutionConfirm(true); }).catch((cause) => setError(String(cause))); }}><Bot size={14}/>{tr("app.creator.agent.start")}</Button><button className="button quiet" disabled={agentRunActive || Boolean(busy)} onClick={(event) => openAgentHandoff(event.currentTarget)}>{tr("app.creator.agent.manual")}</button></div>
 	                      <p className="runtime-disclosure"><ShieldCheck size={13}/>{tr("app.creator.agent.boundary")}</p>
 	                    </section>

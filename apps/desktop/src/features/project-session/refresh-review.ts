@@ -7,4 +7,5 @@ export async function refreshReview(id: string, setProject: Dispatch<SetStateAct
   setProject(current => current?.id === id && current.history.currentVersionId === response.versionId
     ? { ...current, tasks: response.tasks ?? current.tasks, patchSets: response.patchSets ?? current.patchSets, workflows: response.projectWorkflows ?? current.workflows, readModels: {...current.readModels, review: response.versionId} }
     : current);
+  return response;
 }

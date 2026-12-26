@@ -11,6 +11,9 @@ export async function mockAiApproval(request: AiApprovalRequest): Promise<CoreEn
     if (existing) return existing;
     const preview = approvals.get(request.approvalId);
     if (!preview) throw new Error("发送授权不存在，请重新预检。");
+    if (request.maxNewBatches !== undefined && preview.batchCount - preview.reusedBatchCount > request.maxNewBatches) {
+      throw new Error("ai_batch_budget_exceeded: 本次发送超过批次上限，未发出请求");
+    }
     const launch = (async () => {
       const current = (await mockRun(["project", "show", preview.spec.projectId])).project;
       if (current?.history.currentVersionId !== preview.spec.expectedVersionId) throw new Error("项目版本已变化，请重新预检。");
@@ -31,7 +34,16 @@ export async function mockAiApproval(request: AiApprovalRequest): Promise<CoreEn
   const target = spec.target;
   const service = target.kind === "api" ? environment.aiServices.services.find((item) => item.id === target.service_config_id) : null;
   const segments = project.transcript.segments;
+  let batchCount = 0, lines = 0, chars = 0;
+  for (const segment of segments) {
+    const length = Array.from(segment.text).length;
+    if (lines === 60 || (lines && chars + length > 12_000)) { lines = 0; chars = 0; }
+    if (lines === 0) batchCount++;
+    lines++;
+    chars += length;
+  }
   const preview: AiSendPreview = {
+    batchCount: ["summary", "speaker_names"].includes(spec.kind) ? 1 : batchCount, reusedBatchCount: 0, reuseFromRun: null,
     approvalId: crypto.randomUUID(), payloadHash: "browser-simulation", spec,
     receiver: spec.target.kind === "codex" ? "Codex：接收方未核实，可能使用远程模型" : service?.displayName ?? "浏览器模拟服务",
     endpoint: service ? new URL(service.baseUrl).origin : null, model: spec.target.kind === "api" ? spec.target.model_id : null, receiverVerified: false,

@@ -25,6 +25,12 @@ pub struct AiSendPreview {
     pub model: Option<String>,
     pub receiver_verified: bool,
     pub configuration_revision: String,
+    #[serde(default)]
+    pub batch_count: u32,
+    #[serde(default)]
+    pub reused_batch_count: u32,
+    #[serde(default)]
+    pub reuse_from_run: Option<String>,
     pub segment_count: u32,
     pub character_count: u32,
     pub start_time: f64,
@@ -42,5 +48,8 @@ pub enum AiApprovalRequest {
     Execute {
         #[serde(rename = "approvalId")]
         approval_id: String,
+        #[serde(rename = "maxNewBatches", default)]
+        #[ts(optional)]
+        max_new_batches: Option<u32>,
     },
 }

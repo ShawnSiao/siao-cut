@@ -10,14 +10,6 @@ use crate::ai_services::{
 
 use super::execution::ExecutionTarget;
 
-#[derive(Debug)]
-pub struct ApiBatchResult {
-    pub value: Value,
-    pub provider_request_id: Option<String>,
-    pub usage: Option<Value>,
-    pub retry_count: u32,
-}
-
 pub fn validate_target(target: &ExecutionTarget) -> Result<Option<String>> {
     let home = crate::db::home_dir();
     validate_target_with(
@@ -62,7 +54,8 @@ pub fn execute(
     target: &ExecutionTarget,
     payload: &Value,
     schema: &Value,
-) -> Result<ApiBatchResult> {
+    record: impl FnOnce(Option<&str>, Option<&Value>, u32) -> Result<()>,
+) -> Result<Value> {
     let home = crate::db::home_dir();
     execute_with(
         target,
@@ -70,6 +63,7 @@ pub fn execute(
         schema,
         &AiServiceStore::for_home(&home),
         &NetworkStore::for_home(&home),
+        record,
     )
 }
 
@@ -79,7 +73,8 @@ fn execute_with(
     schema: &Value,
     services: &AiServiceStore,
     network: &NetworkStore,
-) -> Result<ApiBatchResult> {
+    record: impl FnOnce(Option<&str>, Option<&Value>, u32) -> Result<()>,
+) -> Result<Value> {
     let ExecutionTarget::Api {
         service_config_id,
         service_revision,
@@ -123,18 +118,40 @@ fn execute_with(
         }))?,
         schema_name: format!("siaocut_{kind}_result"),
         schema: schema.clone(),
-    }).map_err(|failure| {
-        let request = failure.provider_request_id.as_deref().map(|id| format!("；厂商请求 ID：{id}")).unwrap_or_default();
-        anyhow!("{}: {}{}{}", failure.error.code(), failure.error, request, failure.retry_after.map(|delay| format!("；服务建议 {} 秒后再尝试，请重新授权", delay.as_secs())).unwrap_or_default())
-    })?;
-    let value = serde_json::from_str(&output.output_text)
-        .map_err(|_| anyhow!("invalid_response: AI 服务返回的结果不是有效 JSON"))?;
-    Ok(ApiBatchResult {
-        value,
-        provider_request_id: output.provider_request_id,
-        usage: output.usage,
-        retry_count: output.retry_count,
-    })
+    });
+    let output = match output {
+        Ok(output) => output,
+        Err(failure) => {
+            record(
+                failure.provider_request_id.as_deref(),
+                failure.usage.as_ref(),
+                0,
+            )?;
+            let request = failure
+                .provider_request_id
+                .as_deref()
+                .map(|id| format!("；厂商请求 ID：{id}"))
+                .unwrap_or_default();
+            bail!(
+                "{}: {}{}{}",
+                failure.error.code(),
+                failure.error,
+                request,
+                failure
+                    .retry_after
+                    .map(|delay| format!("；服务建议 {} 秒后再尝试，请重新授权", delay.as_secs()))
+                    .unwrap_or_default()
+            )
+        }
+    };
+    // The response may already be billable even if its text fails JSON or task validation.
+    record(
+        output.provider_request_id.as_deref(),
+        output.usage.as_ref(),
+        output.retry_count,
+    )?;
+    serde_json::from_str(&output.output_text)
+        .map_err(|_| anyhow!("invalid_response: AI 服务返回的结果不是有效 JSON"))
 }
 
 fn resolve_service(
@@ -223,15 +240,9 @@ mod tests {
         assert_eq!(value["segments"][0]["text"], "safe");
     }
 
-    #[test]
-    fn api_executor_uses_memory_credentials_and_sends_only_projected_text() {
-        let temp = tempdir().unwrap();
-        let server = serve_once(
-            200,
-            r#"{"id":"chat_1","choices":[{"message":{"content":"{\"baseVersionId\":\"v1\",\"processedSegmentIds\":[\"s1\"],\"patches\":[]}"}}],"usage":{"total_tokens":9}}"#,
-        );
+    fn mock_api(path: &std::path::Path, url: &str) -> (AiServiceStore, ExecutionTarget) {
         let credentials = Arc::new(MemoryCredentialStore::default());
-        let services = AiServiceStore::new(temp.path().join("ai.json"), credentials);
+        let services = AiServiceStore::new(path.join("ai.json"), credentials);
         let settings = services
             .save(SaveAiServiceInput {
                 expected_revision: 0,
@@ -239,7 +250,7 @@ mod tests {
                 provider_id: AiProviderId::Custom,
                 display_name: "Mock compatible".into(),
                 protocol: AiProtocol::OpenaiChatCompletions,
-                base_url: Some(server.url.clone()),
+                base_url: Some(url.to_owned()),
                 model_id: Some("test-model".into()),
                 api_key: Some("memory-only-secret".into()),
             })
@@ -251,6 +262,47 @@ mod tests {
             network_revision: 0,
             model_id: "test-model".into(),
         };
+        (services, target)
+    }
+
+    #[test]
+    fn malformed_generation_still_reports_request_and_usage_before_rejection() {
+        for body in [
+            r#"{"id":"chat_bad","choices":[{"message":{"content":"incomplete"}}],"usage":{"total_tokens":19}}"#,
+            r#"{"id":"chat_bad","choices":[],"usage":{"total_tokens":19}}"#,
+        ] {
+            let temp = tempdir().unwrap();
+            let server = serve_once(200, body);
+            let (services, target) = mock_api(temp.path(), &server.url);
+            let mut reported = None;
+            let result = execute_with(
+                &target,
+                &json!({"kind":"polish","segments":[]}),
+                &json!({"type":"object"}),
+                &services,
+                &NetworkStore::for_home(temp.path()),
+                |id, usage, _| {
+                    reported = Some((id.map(str::to_owned), usage.cloned()));
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                reported,
+                Some((Some("chat_bad".into()), Some(json!({"total_tokens":19}))))
+            );
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn api_executor_uses_memory_credentials_and_sends_only_projected_text() {
+        let temp = tempdir().unwrap();
+        let server = serve_once(
+            200,
+            r#"{"id":"chat_1","choices":[{"message":{"content":"{\"baseVersionId\":\"v1\",\"processedSegmentIds\":[\"s1\"],\"patches\":[]}"}}],"usage":{"total_tokens":9}}"#,
+        );
+        let (services, target) = mock_api(temp.path(), &server.url);
         let result = execute_with(
             &target,
             &json!({
@@ -264,9 +316,15 @@ mod tests {
             &json!({"type":"object"}),
             &services,
             &NetworkStore::for_home(temp.path()),
+            |id, usage, retries| {
+                assert_eq!(id, Some("chat_1"));
+                assert_eq!(usage, Some(&json!({"total_tokens":9})));
+                assert_eq!(retries, 0);
+                Ok(())
+            },
         )
         .unwrap();
-        assert_eq!(result.value["baseVersionId"], "v1");
+        assert_eq!(result["baseVersionId"], "v1");
         let request = server.finish();
         let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
         assert!(body.contains("safe subtitle"));

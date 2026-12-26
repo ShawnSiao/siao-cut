@@ -28,9 +28,60 @@ fn fake_enqueue(
     let p = project::load(db, &tasks::project_id(db, task_id)?)?;
     let task = p.tasks.iter().find(|t| t.id == task_id).unwrap();
     let run_id = new_id("ar");
-    db.execute("INSERT INTO agent_runs(id,task_id,project_id,status,base_version_id,progress,current_batch,batch_count,timeout_seconds,created_at,updated_at,attempt_count) VALUES(?1,?2,?3,'queued',?4,0,0,1,30,?5,?5,1)",
-        params![run_id, task_id, p.id, task.base_version_id, now()])?;
+    let ids = crate::translation::task_segment_ids(db, task_id)?;
+    let plan = crate::agent::batching::plan(db, &task.kind, &ids)?;
+    db.execute("INSERT INTO agent_runs(id,task_id,project_id,status,base_version_id,progress,current_batch,batch_count,timeout_seconds,created_at,updated_at,attempt_count) VALUES(?1,?2,?3,'queued',?4,0,0,?6,30,?5,?5,1)",
+        params![run_id, task_id, p.id, task.base_version_id, now(), plan.len()])?;
+    for (i, ids) in plan.iter().enumerate() {
+        db.execute("INSERT INTO agent_run_batches(id,run_id,ordinal,status,segment_ids_json,created_at,updated_at) VALUES(?1,?2,?3,'queued',?4,?5,?5)",
+            params![new_id("arb"),run_id,i,serde_json::to_string(ids)?,now()])?;
+    }
     agent_runner::load(db, &run_id)
+}
+
+#[test]
+fn fresh_preview_is_read_only_and_matches_the_persisted_claim_for_every_task_kind() -> Result<()> {
+    let (_temp, mut db, mut spec) = setup();
+    project::add_segment(
+        &mut db,
+        &spec.project_id,
+        2.,
+        4.,
+        "未修改的第二句".into(),
+        None,
+    )?;
+    spec.expected_version_id = project::current_version_id(&db, &spec.project_id)?.unwrap();
+    for kind in [
+        "proofread",
+        "translate",
+        "punctuate",
+        "speaker_names",
+        "summary",
+        "cut",
+        "polish",
+        "edit",
+    ] {
+        spec.kind = kind.into();
+        spec.language = (kind == "translate").then(|| "en".into());
+        spec.task_id = None;
+        let before: i64 = db.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        let fresh = build_payload(&mut db, &spec)?;
+        let after: i64 = db.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        assert_eq!(before, after, "{kind} preview wrote temporary rows");
+        let task = tasks::create_with_locale(
+            &mut db,
+            &spec.project_id,
+            kind,
+            spec.language.clone(),
+            &spec.instruction_locale,
+        )?;
+        let project = project::load(&db, &spec.project_id)?;
+        let claim = tasks::build_claim_payload(&db, &project, &task)?;
+        assert_eq!(fresh, api_executor::remote_payload(claim)?, "{kind}");
+        spec.task_id = Some(task.id);
+        assert_eq!(fresh, build_payload(&mut db, &spec)?, "{kind}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -98,7 +149,7 @@ fn translation_approval_matches_partitioned_send_without_changing_the_manual_cla
         .unwrap();
     let preview = preview(&mut db, spec.clone()).unwrap();
     assert_eq!(preview.segment_count, 61);
-    let (run, _) = consume_with(&mut db, &preview.approval_id, fake_enqueue).unwrap();
+    let (run, _) = consume_with(&mut db, &preview.approval_id, None, fake_enqueue).unwrap();
     let (_, _, claim) = tasks::claim(&mut db, "test-worker", Some(&run.task_id))
         .unwrap()
         .unwrap();
@@ -142,11 +193,11 @@ fn translation_approval_matches_partitioned_send_without_changing_the_manual_cla
 fn repeated_confirmation_after_reopen_returns_the_same_run_and_dispatch_is_fenced() {
     let (temp, mut db, spec) = setup();
     let preview = preview(&mut db, spec.clone()).unwrap();
-    let (run, launch) = consume_with(&mut db, &preview.approval_id, fake_enqueue).unwrap();
+    let (run, launch) = consume_with(&mut db, &preview.approval_id, None, fake_enqueue).unwrap();
     assert!(launch);
     drop(db);
     let mut db = db::open_at(&temp.path().join("test.db")).unwrap();
-    let (same, launch) = consume_with(&mut db, &preview.approval_id, |_, _, _| {
+    let (same, launch) = consume_with(&mut db, &preview.approval_id, None, |_, _, _| {
         panic!("must not enqueue twice")
     })
     .unwrap();
@@ -192,7 +243,7 @@ fn changed_project_or_context_cannot_consume_old_consent() {
         None,
     )
     .unwrap();
-    let error = consume_with(&mut db, &approved.approval_id, |_, _, _| {
+    let error = consume_with(&mut db, &approved.approval_id, None, |_, _, _| {
         panic!("stale consent must not launch")
     })
     .unwrap_err();
@@ -209,7 +260,7 @@ fn changed_project_or_context_cannot_consume_old_consent() {
 fn different_payload_and_configuration_are_rejected_before_dispatch() {
     let (_temp, mut db, spec) = setup();
     let mut approved = preview(&mut db, spec).unwrap();
-    let (run, _) = consume_with(&mut db, &approved.approval_id, fake_enqueue).unwrap();
+    let (run, _) = consume_with(&mut db, &approved.approval_id, None, fake_enqueue).unwrap();
     let mut payload: Value = serde_json::from_str(&approved.payload_json).unwrap();
     payload["segments"][0]["text"] = json!("unapproved text");
     assert!(payload_for_run(&db, &run, payload).is_err());
@@ -236,7 +287,7 @@ fn enqueue_failure_rolls_back_task_and_preserves_retryable_approval() {
     let (_temp, mut db, spec) = setup();
     let approved = preview(&mut db, spec.clone()).unwrap();
     assert!(
-        consume_with(&mut db, &approved.approval_id, |_, _, _| bail!(
+        consume_with(&mut db, &approved.approval_id, None, |_, _, _| bail!(
             "simulated disk failure"
         ))
         .is_err()
@@ -248,7 +299,7 @@ fn enqueue_failure_rolls_back_task_and_preserves_retryable_approval() {
             .is_empty()
     );
     assert!(
-        consume_with(&mut db, &approved.approval_id, fake_enqueue)
+        consume_with(&mut db, &approved.approval_id, None, fake_enqueue)
             .unwrap()
             .1
     );
@@ -279,7 +330,7 @@ fn repreview_of_a_waiting_task_uses_the_latest_text_and_replaces_it_only_on_conf
             .contains("Text added while awaiting consent")
     );
     assert_eq!(project::load(&db, &spec.project_id).unwrap().tasks.len(), 1);
-    let (run, _) = consume_with(&mut db, &approved.approval_id, fake_enqueue).unwrap();
+    let (run, _) = consume_with(&mut db, &approved.approval_id, None, fake_enqueue).unwrap();
     assert_ne!(run.task_id, old.id);
     let current = project::load(&db, &spec.project_id).unwrap();
     assert_eq!(
@@ -318,16 +369,74 @@ fn only_confirmed_previews_persist_subtitle_text_and_only_after_matching_the_dig
     };
     assert_eq!(copies(&db), 0);
     db.execute("UPDATE ai_send_approvals SET preview_json=json_set(preview_json,'$.payloadHash','changed') WHERE id=?1", [&first.approval_id]).unwrap();
-    let error = consume_with(&mut db, &first.approval_id, |_, _, _| {
+    let error = consume_with(&mut db, &first.approval_id, None, |_, _, _| {
         panic!("changed digest must not launch")
     })
     .unwrap_err();
     assert!(error.to_string().contains("ai_approval_stale"));
     assert_eq!(copies(&db), 0);
-    consume_with(&mut db, &second.approval_id, fake_enqueue).unwrap();
+    consume_with(&mut db, &second.approval_id, None, fake_enqueue).unwrap();
     assert_eq!(copies(&db), 1);
     assert_eq!(
         load(&db, &second.approval_id).unwrap().payload_json,
         second.payload_json
     );
+}
+
+#[test]
+fn retry_only_authorizes_the_missing_translation_and_fences_reused_dispatch() -> Result<()> {
+    let (_temp, mut db, mut spec) = setup();
+    spec.kind = "translate".into();
+    spec.language = Some("en".into());
+    // Force two batches by text length, far below the segment limit.
+    project::add_segment(&mut db, &spec.project_id, 3., 7., "字".repeat(12000), None)?;
+    spec.expected_version_id = project::current_version_id(&db, &spec.project_id)?.unwrap();
+    let first = preview(&mut db, spec.clone())?;
+    assert_eq!(first.batch_count, 2);
+    let err = consume_with(&mut db, &first.approval_id, Some(1), |_, _, _| {
+        panic!("exceeded cap")
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("ai_batch_budget_exceeded"));
+    let (old, _) = consume_with(&mut db, &first.approval_id, Some(2), fake_enqueue)?;
+    db.execute(
+        "UPDATE agent_runs SET status='failed' WHERE id=?1",
+        [&old.id],
+    )?;
+    db.execute(
+        "UPDATE tasks SET status='failed' WHERE id=?1",
+        [&old.task_id],
+    )?;
+    db.execute("UPDATE agent_run_batches SET status='completed',result_json='{}',attempt_count=1,usage_json='{}' WHERE run_id=?1 AND ordinal=0", [&old.id])?;
+    let retry = preview(&mut db, spec.clone())?;
+    assert_eq!(
+        (
+            retry.segment_count,
+            retry.character_count,
+            retry.reused_batch_count
+        ),
+        (1, 12000, 1)
+    );
+    assert!(!retry.payload_json.contains("Actual subtitle"));
+    let mut other = spec.clone();
+    other.language = Some("ja".into());
+    assert_eq!(preview(&mut db, other)?.reused_batch_count, 0);
+    db.execute(
+        "UPDATE agent_run_batches SET status='failed' WHERE run_id=?1 AND ordinal=0",
+        [&old.id],
+    )?;
+    assert!(consume_with(&mut db, &retry.approval_id, Some(1), fake_enqueue).is_err());
+    db.execute(
+        "UPDATE agent_run_batches SET status='completed' WHERE run_id=?1 AND ordinal=0",
+        [&old.id],
+    )?;
+    let (run, _) = consume_with(&mut db, &retry.approval_id, Some(1), fake_enqueue)?;
+    let seeded = agent_runner::load(&db, &run.id)?;
+    assert_eq!(seeded.batches[0].status, "completed");
+    assert_eq!(seeded.batches[0].attempt_count, 0);
+    assert!(seeded.batches[0].usage.is_none());
+    assert!(authorize_dispatch(&db, &run, &seeded.batches[0].id).is_err());
+    authorize_dispatch(&db, &run, &seeded.batches[1].id)?;
+    assert!(authorize_dispatch(&db, &run, &seeded.batches[1].id).is_err());
+    Ok(())
 }

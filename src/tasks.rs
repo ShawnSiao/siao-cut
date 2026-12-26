@@ -107,6 +107,28 @@ pub(crate) fn create_for_workflow(
     workflow_id: Option<&str>,
     instruction_locale: &str,
 ) -> Result<Task> {
+    let project = project::load_workspace(db, project_id)?;
+    let (task, segment_ids) =
+        prepare_task(&project, kind, language, workflow_id, instruction_locale)?;
+    let glossary_version = (kind == "translate").then_some(project.glossary.version);
+    let tx = crate::write_transaction::WriteTransaction::begin(db)?;
+    tx.execute(
+        "INSERT INTO tasks(id,project_id,kind,language,status,created_at,base_version_id,progress,attempt_count,workflow_id,instruction_locale,glossary_version) VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?9,?10)",
+        params![&task.id, project_id, &task.kind, &task.language, &task.status, &task.created_at, &task.base_version_id, &task.workflow_id, &task.instruction_locale, glossary_version.map(i64::from)],
+    )?;
+    store_task_segments(&tx, &project, &task.id, &segment_ids)?;
+    append_event(&tx, &task.id, project_id, "queued", Some(0.0), "任务已创建")?;
+    tx.commit()?;
+    Ok(task)
+}
+
+fn prepare_task(
+    project: &Project,
+    kind: &str,
+    language: Option<String>,
+    workflow_id: Option<&str>,
+    instruction_locale: &str,
+) -> Result<(Task, Vec<String>)> {
     if ![
         "polish",
         "translate",
@@ -127,23 +149,7 @@ pub(crate) fn create_for_workflow(
     if !["zh-CN", "en-US"].contains(&instruction_locale) {
         bail!("instruction_locale_invalid: --locale 必须为 zh-CN 或 en-US")
     }
-    let project = project::load(db, project_id)?;
-    let segment_ids = if kind == "translate" {
-        let language = language.as_deref().expect("translation language checked");
-        let selected = translation::target_segment_ids(&project, language);
-        if selected.is_empty() {
-            bail!("translation_up_to_date: 当前译文没有过期段或质量失败段")
-        }
-        selected
-    } else {
-        project
-            .transcript
-            .segments
-            .iter()
-            .map(|segment| segment.id.clone())
-            .collect()
-    };
-    let glossary_version = (kind == "translate").then_some(project.glossary.version);
+    let segment_ids = select_task_segments(project, kind, language.as_deref())?;
     let task = Task {
         id: new_id("t"),
         kind: kind.to_owned(),
@@ -162,15 +168,18 @@ pub(crate) fn create_for_workflow(
         workflow_id: workflow_id.map(str::to_owned),
         instruction_locale: instruction_locale.to_owned(),
     };
-    let tx = crate::write_transaction::WriteTransaction::begin(db)?;
-    tx.execute(
-        "INSERT INTO tasks(id,project_id,kind,language,status,created_at,base_version_id,progress,attempt_count,workflow_id,instruction_locale,glossary_version) VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?9,?10)",
-        params![&task.id, project_id, &task.kind, &task.language, &task.status, &task.created_at, &task.base_version_id, &task.workflow_id, &task.instruction_locale, glossary_version.map(i64::from)],
-    )?;
-    store_task_segments(&tx, &project, &task.id, &segment_ids)?;
-    append_event(&tx, &task.id, project_id, "queued", Some(0.0), "任务已创建")?;
-    tx.commit()?;
-    Ok(task)
+    Ok((task, segment_ids))
+}
+
+pub(crate) fn preview_claim_payload(
+    db: &Connection,
+    project: &Project,
+    kind: &str,
+    language: Option<String>,
+    instruction_locale: &str,
+) -> Result<Value> {
+    let (task, ids) = prepare_task(project, kind, language, None, instruction_locale)?;
+    payload_for_segments(db, project, &task, ids)
 }
 
 pub fn reconcile_expired(db: &mut Connection) -> Result<usize> {
@@ -546,7 +555,6 @@ pub(crate) fn build_claim_payload(
         bail!("task_base_version_conflict: 项目版本已变化，请重新创建或重试任务")
     }
     let task_segment_ids = translation::task_segment_ids(db, &task.id)?;
-    let task_segment_set = task_segment_ids.iter().collect::<BTreeSet<_>>();
     let task_glossary_version: Option<i64> = db.query_row(
         "SELECT glossary_version FROM tasks WHERE id=?1",
         [&task.id],
@@ -557,6 +565,16 @@ pub(crate) fn build_claim_payload(
     {
         bail!("glossary_version_conflict: 术语表版本已变化，请重新创建翻译任务")
     }
+    payload_for_segments(db, project, task, task_segment_ids)
+}
+
+fn payload_for_segments(
+    db: &Connection,
+    project: &Project,
+    task: &Task,
+    task_segment_ids: Vec<String>,
+) -> Result<Value> {
+    let task_segment_set = task_segment_ids.iter().collect::<BTreeSet<_>>();
     let instructions = task_instructions(&task.kind, &task.instruction_locale);
     let include_words = !matches!(task.kind.as_str(), "punctuate" | "speaker_names");
     let mut words_by_segment = BTreeMap::<&str, Vec<Value>>::new();
@@ -963,7 +981,7 @@ fn task_instructions(kind: &str, instruction_locale: &str) -> &'static str {
                 "Polish each segment and correct clear transcription errors without changing facts."
             }
             "proofread" => {
-                "Proofread each segment and correct spelling, punctuation, and clear transcription errors."
+                "Proofread each segment and correct spelling, punctuation, and clear transcription errors. If no edits are needed, return empty patches and list every segment ID exactly once in processedSegmentIds."
             }
             "punctuate" => {
                 "Add punctuation and sentence casing only. Preserve every spoken word and return reviewable segment patches."
@@ -983,7 +1001,9 @@ fn task_instructions(kind: &str, instruction_locale: &str) -> &'static str {
     match kind {
         "translate" => "逐段翻译，保留原意与术语。",
         "polish" => "逐段润色，纠正明显转写错误，不删改事实。",
-        "proofread" => "逐段校对，修正错别字、标点和明显转写错误。",
+        "proofread" => {
+            "逐段校对，修正错别字、标点和明显转写错误。无需修改时返回空 patches，并在 processedSegmentIds 中列出全部字幕段 ID，每个恰好一次。"
+        }
         "punctuate" => "只补充标点和必要的句首大小写，保留全部口述词，按字幕段返回待审建议。",
         "speaker_names" => {
             "只根据自我介绍或明确文本证据推断人物显示名；证据不足时不要猜测，结果必须等待人工审阅。"
@@ -1528,7 +1548,7 @@ pub fn submit(
         .get("patches")
         .or_else(|| response.get("segments"))
         .and_then(Value::as_array);
-    if let Some(patches) = submitted_patches {
+    if let Some(patches) = submitted_patches.filter(|items| !items.is_empty()) {
         let allowed = translation::task_segment_ids(&tx, task_id)?
             .into_iter()
             .collect::<BTreeSet<_>>();
@@ -1560,28 +1580,41 @@ pub fn submit(
         response_base,
         &response,
     )?;
+    let no_changes = patch_set.status == "no_changes";
+    let (status, workflow, event, message) = if no_changes {
+        ("done", "completed", "completed", "校对完成，无需修改")
+    } else {
+        (
+            "review",
+            "needs_review",
+            "review",
+            "Agent 结果已提交，等待人工审阅",
+        )
+    };
     let changed = tx.execute(
         "UPDATE tasks
-         SET status='review',progress=1,lease_worker=NULL,lease_id=NULL,
-             lease_expires_at=NULL,claim_payload_json=NULL
+         SET status=?5,progress=1,lease_worker=NULL,lease_id=NULL,
+             lease_expires_at=NULL,claim_payload_json=NULL,completed_at=?6
          WHERE id=?1 AND status IN ('claimed','running')
            AND lease_worker=?2 AND lease_id=?3 AND lease_expires_at>=?4
            AND cancel_requested_at IS NULL",
-        params![task_id, worker, lease_id, &cutoff],
+        params![
+            task_id,
+            worker,
+            lease_id,
+            &cutoff,
+            status,
+            no_changes.then_some(&cutoff)
+        ],
     )?;
     if changed == 0 {
         bail!("task_lease_mismatch: 当前任务租约已失效，结果未提交")
     }
-    set_workflow_status(&tx, task_id, "needs_review")?;
-    crate::auto_workflow::agent_result_ready(&tx, task_id)?;
-    append_event(
-        &tx,
-        task_id,
-        &project_id,
-        "review",
-        Some(1.0),
-        "Agent 结果已提交，等待人工审阅",
-    )?;
+    set_workflow_status(&tx, task_id, workflow)?;
+    if !no_changes {
+        crate::auto_workflow::agent_result_ready(&tx, task_id)?;
+    }
+    append_event(&tx, task_id, &project_id, event, Some(1.0), message)?;
     tx.commit()?;
     Ok((
         project_id.clone(),
@@ -1627,22 +1660,25 @@ fn store_task_segments(
     segment_ids: &[String],
 ) -> Result<()> {
     db.execute("DELETE FROM task_segments WHERE task_id=?1", [task_id])?;
+    let sources = project
+        .transcript
+        .segments
+        .iter()
+        .map(|segment| (segment.id.as_str(), segment.text.as_str()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut insert = db.prepare(
+        "INSERT INTO task_segments(task_id,segment_id,source_hash,ordinal) VALUES(?1,?2,?3,?4)",
+    )?;
     for (ordinal, segment_id) in segment_ids.iter().enumerate() {
-        let source = project
-            .transcript
-            .segments
-            .iter()
-            .find(|segment| segment.id == *segment_id)
+        let source = sources
+            .get(segment_id.as_str())
             .ok_or_else(|| anyhow!("subtitle_segment_not_found: 字幕段不存在：{segment_id}"))?;
-        db.execute(
-            "INSERT INTO task_segments(task_id,segment_id,source_hash,ordinal) VALUES(?1,?2,?3,?4)",
-            params![
-                task_id,
-                segment_id,
-                translation::source_hash(&source.text),
-                ordinal as i64
-            ],
-        )?;
+        insert.execute(params![
+            task_id,
+            segment_id,
+            translation::source_hash(source),
+            ordinal as i64
+        ])?;
     }
     Ok(())
 }
@@ -2127,6 +2163,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, ("queued".into(), None, 0));
+    }
+
+    #[test]
+    fn complete_proofread_without_changes_closes_the_workflow_without_editing() -> Result<()> {
+        let (_temp, mut db, project, first) = fixture();
+        let second = project::add_segment(&mut db, &project.id, 1.0, 2.0, "第二句".into(), None)?;
+        let workflow = crate::workflows::create(&mut db, &project.id, "proofread", None)?;
+        let id = &workflow.task_id;
+        let (_, claimed, payload) = claim(&mut db, "agent", Some(id))?.unwrap();
+        let before = project::load(&db, &project.id)?;
+        let response = json!({
+            "taskId": id, "baseVersionId": payload["baseVersionId"],
+            "processedSegmentIds": [second.id, first], "patches": []
+        });
+        for invalid in [
+            json!({"processedSegmentIds": null}),
+            json!({"processedSegmentIds": [first]}),
+            json!({"processedSegmentIds": [first, first]}),
+            json!({"processedSegmentIds": [first, "unrelated"]}),
+            json!({"taskId": "another-task"}),
+            json!({"baseVersionId": "another-version"}),
+            json!({"segments": [{"segmentId": first, "text": "oops"}]}),
+            json!({"patches": [{"segmentId":first,"before":"你好","after":" "}]}),
+        ] {
+            let mut bad = response.clone();
+            bad.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(submit(&mut db, id, "agent", lease_id(&claimed), bad).is_err());
+        }
+        assert_eq!(project::load(&db, &project.id)?, before);
+        let (_, task, patches) = submit(&mut db, id, "agent", lease_id(&claimed), response)?;
+        assert_eq!(task.status, "done");
+        assert!(task.completed_at.is_some() && task.lease.is_none());
+        assert_eq!(task.progress, 1.0);
+        assert_eq!(patches.status, "no_changes");
+        assert!(patches.items.is_empty());
+        assert!(patches::review_all(&mut db, id, "apply").is_err());
+        assert_eq!(events(&db, id, 0)?.last().unwrap().kind, "completed");
+        let after = project::load(&db, &project.id)?;
+        assert_eq!(after.workflows[0].status, "completed");
+        assert_eq!(after.transcript, before.transcript);
+        assert_eq!(after.versions, before.versions);
+        assert_eq!(after.history, before.history);
+        Ok(())
+    }
+
+    #[test]
+    fn no_changes_requires_a_current_nonempty_proofread_task() -> Result<()> {
+        for case in ["changed", "unscoped", "translate", "polish"] {
+            let (_temp, mut db, project, segment) = fixture();
+            let (kind, language) = match case {
+                "translate" => ("translate", Some("en".into())),
+                "polish" => ("polish", None),
+                _ => ("proofread", None),
+            };
+            let task = create(&mut db, &project.id, kind, language)?;
+            let (_, claimed, payload) = claim(&mut db, "agent", Some(&task.id))?.unwrap();
+            if case == "changed" {
+                project::edit_segment(&mut db, &project.id, &segment, "已编辑".into())?;
+            } else if case == "unscoped" {
+                db.execute("DELETE FROM task_segments WHERE task_id=?1", [&task.id])?;
+            }
+            let response = json!({
+                "baseVersionId":payload["baseVersionId"],
+                "processedSegmentIds":[segment], "patches":[]
+            });
+            assert!(
+                submit(&mut db, &task.id, "agent", lease_id(&claimed), response).is_err(),
+                "{case}"
+            );
+            assert!(project::load(&db, &project.id)?.patch_sets.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

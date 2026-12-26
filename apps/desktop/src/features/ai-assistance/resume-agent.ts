@@ -21,7 +21,8 @@ export async function resumeAgentWithRecovery(input: Recovery) {
     if (!requiresNewApproval(cause) || !project) throw cause;
     const refreshed = await input.refreshProject(project.id);
     if (input.activeProjectIdRef.current !== project.id) return;
-    const task = refreshed.tasks.find(item => item.id === agentRun.taskId);
+    const task = refreshed.tasks.find(item => item.id === agentRun.taskId)
+      ?? project.tasks.find(item => item.id === agentRun.taskId);
     if (task && ["polish", "proofread", "edit", "translate", "punctuate", "speaker_names"].includes(task.kind)) input.setAgentWorkflowKind(task.kind as WorkflowKind);
     input.setAiApprovalTaskId(null); input.setError(null); input.setNotice(approvalRecoveryMessage);
     input.setShowAiExecutionConfirm(true);

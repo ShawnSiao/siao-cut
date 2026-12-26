@@ -281,3 +281,20 @@
 }
 
 .ai-payload-preview pre { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; }
+
+.ai-batch-budget {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.ai-batch-budget input {
+  width: 5em;
+  font: inherit;
+  padding: 2px 4px;
+}
+
+.ai-batch-budget [role="alert"] {
+  font-weight: 600;
+}
