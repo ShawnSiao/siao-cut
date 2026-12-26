@@ -66,6 +66,79 @@ fn preview_contains_actual_scope_but_creates_no_task_or_run() {
 }
 
 #[test]
+fn translation_approval_matches_partitioned_send_without_changing_the_manual_claim() {
+    use crate::agent::batching;
+    let (_temp, mut db, mut spec) = setup();
+    spec.kind = "translate".into();
+    spec.language = Some("en".into());
+    let tx = db.transaction().unwrap();
+    for i in 1..=60 {
+        tx.execute(
+            "INSERT INTO segments(id,project_id,start_seconds,end_seconds,text) VALUES(?1,?2,?3,?4,?5)",
+            params![format!("s-{i}"), spec.project_id, i*2, i*2+1, format!("第{i}段")],
+        ).unwrap();
+    }
+    tx.execute(
+        "INSERT INTO words(id,project_id,segment_id,start_seconds,end_seconds,text,confidence,ordinal)
+         VALUES('w-1',?1,'s-1',2,3,'raw-word',0.75,0)",
+        [&spec.project_id],
+    ).unwrap();
+    project::snapshot_in_transaction(&tx, &spec.project_id, "translation fixture").unwrap();
+    tx.commit().unwrap();
+    crate::translation::replace_language(
+        &mut db,
+        &spec.project_id,
+        "en",
+        0,
+        vec![("字幕".into(), "subtitles".into())],
+    )
+    .unwrap();
+    spec.expected_version_id = project::current_version_id(&db, &spec.project_id)
+        .unwrap()
+        .unwrap();
+    let preview = preview(&mut db, spec.clone()).unwrap();
+    assert_eq!(preview.segment_count, 61);
+    let (run, _) = consume_with(&mut db, &preview.approval_id, fake_enqueue).unwrap();
+    let (_, _, claim) = tasks::claim(&mut db, "test-worker", Some(&run.task_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim["segments"][1]["words"][0]["text"], "raw-word");
+    assert!(claim["segments"][1]["sourceHash"].is_string());
+    let ids: Vec<String> =
+        serde_json::from_value(claim["translationContext"]["segmentIds"].clone()).unwrap();
+    assert_eq!(ids.len(), 61);
+    let mut changed = claim.clone();
+    changed["translationContext"]["glossary"][0]["target"] = json!("unapproved");
+    assert!(payload_for_run(&db, &run, changed).is_err());
+    let mut payload = payload_for_run(&db, &run, claim).unwrap();
+    assert_eq!(
+        serde_json::to_string(&payload).unwrap(),
+        preview.payload_json
+    );
+    let expected = payload["segments"].clone();
+    let mut segments = batching::take_segments(&mut payload).unwrap();
+    let batches = batching::plan(&db, "translate", &ids).unwrap();
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [60, 1]);
+    let mut combined = vec![];
+    for ids in &batches {
+        let task = batching::payload_for_batch(&payload, &mut segments, ids).unwrap();
+        assert_eq!(api_executor::remote_payload(task.clone()).unwrap(), task);
+        let context = &task["translationContext"];
+        assert!(context.get("segmentIds").is_none());
+        assert_eq!(context["glossary"][0]["target"], "subtitles");
+        assert_eq!(context["subtitleConstraints"]["maxLineCharacters"], 42);
+        for (id, segment) in ids.iter().zip(task["segments"].as_array().unwrap()) {
+            assert_eq!(&segment["id"], id);
+            assert!(segment.get("sourceHash").is_none());
+            assert!(segment.get("words").is_none());
+            combined.push(segment.clone());
+        }
+    }
+    assert_eq!(Value::Array(combined), expected);
+    assert!(segments.is_empty());
+}
+
+#[test]
 fn repeated_confirmation_after_reopen_returns_the_same_run_and_dispatch_is_fenced() {
     let (temp, mut db, spec) = setup();
     let preview = preview(&mut db, spec.clone()).unwrap();
@@ -82,7 +155,7 @@ fn repeated_confirmation_after_reopen_returns_the_same_run_and_dispatch_is_fence
     let project = project::load(&db, &spec.project_id).unwrap();
     let payload = tasks::build_claim_payload(&db, &project, &project.tasks[0]).unwrap();
     assert_eq!(
-        payload_for_run(&db, &run, &payload).unwrap(),
+        payload_for_run(&db, &run, payload).unwrap(),
         serde_json::from_str::<Value>(&preview.payload_json).unwrap()
     );
     authorize_dispatch(&db, &run, "batch-1").unwrap();
@@ -139,7 +212,7 @@ fn different_payload_and_configuration_are_rejected_before_dispatch() {
     let (run, _) = consume_with(&mut db, &approved.approval_id, fake_enqueue).unwrap();
     let mut payload: Value = serde_json::from_str(&approved.payload_json).unwrap();
     payload["segments"][0]["text"] = json!("unapproved text");
-    assert!(payload_for_run(&db, &run, &payload).is_err());
+    assert!(payload_for_run(&db, &run, payload).is_err());
     approved.configuration_revision = "different configuration".into();
     db.execute(
         "UPDATE ai_send_approvals SET preview_json=?2 WHERE id=?1",
@@ -221,10 +294,40 @@ fn repreview_of_a_waiting_task_uses_the_latest_text_and_replaces_it_only_on_conf
     let task = current.tasks.iter().find(|t| t.id == run.task_id).unwrap();
     let payload = tasks::build_claim_payload(&db, &current, task).unwrap();
     assert_eq!(
-        payload_for_run(&db, &run, &payload).unwrap()["segments"]
+        payload_for_run(&db, &run, payload).unwrap()["segments"]
             .as_array()
             .unwrap()
             .len(),
         2
+    );
+}
+
+#[test]
+fn only_confirmed_previews_persist_subtitle_text_and_only_after_matching_the_digest() {
+    let (_temp, mut db, spec) = setup();
+    let first = preview(&mut db, spec.clone()).unwrap();
+    let second = preview(&mut db, spec).unwrap();
+    assert_ne!(first.approval_id, second.approval_id);
+    assert_eq!(first.payload_json, second.payload_json);
+    assert!(first.payload_json.contains("Actual subtitle"));
+    let copies = |db: &Connection| {
+        db.query_row(
+        "SELECT COUNT(*) FROM ai_send_approvals WHERE instr(preview_json,'Actual subtitle') > 0",
+        [], |row| row.get::<_, i64>(0)
+    ).unwrap()
+    };
+    assert_eq!(copies(&db), 0);
+    db.execute("UPDATE ai_send_approvals SET preview_json=json_set(preview_json,'$.payloadHash','changed') WHERE id=?1", [&first.approval_id]).unwrap();
+    let error = consume_with(&mut db, &first.approval_id, |_, _, _| {
+        panic!("changed digest must not launch")
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("ai_approval_stale"));
+    assert_eq!(copies(&db), 0);
+    consume_with(&mut db, &second.approval_id, fake_enqueue).unwrap();
+    assert_eq!(copies(&db), 1);
+    assert_eq!(
+        load(&db, &second.approval_id).unwrap().payload_json,
+        second.payload_json
     );
 }

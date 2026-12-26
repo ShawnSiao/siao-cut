@@ -482,7 +482,7 @@ fn execute_run_with_executor(
         if task.base_version_id.as_deref() != Some(run.base_version_id.as_str()) {
             bail!("agent_project_version_conflict: Agent 任务基线已变化")
         }
-        let payload = crate::ai_approval::payload_for_run(db, &run, &payload)?;
+        let mut payload = crate::ai_approval::payload_for_run(db, &run, payload)?;
         tasks::heartbeat(
             db,
             &run.task_id,
@@ -496,12 +496,14 @@ fn execute_run_with_executor(
             )),
         )?;
         let batch_rows = load_stored_batch_rows(db, run_id)?;
+        let mut segments = batching::take_segments(&mut payload)?;
         let mut results = Vec::with_capacity(batch_rows.len());
         for (index, batch) in batch_rows.iter().enumerate() {
             if cancel_requested(db, run_id, &run.task_id)? {
                 bail!("agent_run_cancelled: AI 辅助任务已取消")
             }
-            let batch_payload = payload_for_batch(&payload, &batch.segment_ids)?;
+            let batch_payload =
+                batching::payload_for_batch(&payload, &mut segments, &batch.segment_ids)?;
             if batch.status == "completed" {
                 let mut result = batch
                     .result
@@ -1008,43 +1010,6 @@ fn parse_events(reader: impl BufRead) -> EventSummary {
     summary
 }
 
-fn payload_for_batch(payload: &Value, expected_ids: &[String]) -> Result<Value> {
-    let expected = expected_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let mut payload = payload.clone();
-    let object = payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("agent_output_invalid: Agent 任务载荷无效"))?;
-    let segments = object
-        .get("segments")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("agent_batch_incomplete: Agent 任务缺少字幕段"))?
-        .iter()
-        .filter(|segment| {
-            segment
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| expected.contains(id))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if segments.len() != expected_ids.len() {
-        bail!("agent_batch_incomplete: Agent 批次字幕段不完整")
-    }
-    object.insert("segments".to_owned(), Value::Array(segments));
-    object.insert(
-        "runnerRequirements".to_owned(),
-        json!({
-            "baseVersionId": "Return the exact task baseVersionId.",
-            "processedSegmentIds": "Return every supplied segment ID exactly once.",
-            "scope": "Suggestions may only reference supplied segment IDs."
-        }),
-    );
-    Ok(payload)
-}
-
 fn output_schema(kind: &str, base_version_id: &str) -> Value {
     let processed = json!({
         "type": "array",
@@ -1242,6 +1207,9 @@ fn validate_batch_result(payload: &Value, expected_ids: &[String], result: &Valu
         {
             bail!("agent_output_invalid: Agent 建议文本不能为空")
         }
+    }
+    if kind == "translate" && seen != expected {
+        bail!("agent_batch_incomplete: 翻译批次必须逐段返回全部目标字幕")
     }
     Ok(())
 }
@@ -1927,6 +1895,34 @@ mod tests {
             "patches":[{"segmentId":"s-1","before":"one","after":"One.","reason":"punctuation","confidence":0.9}]
         });
         validate_batch_result(&payload, &ids, &result).unwrap();
+    }
+
+    #[test]
+    fn translation_requires_actual_patches_for_every_id_before_completing_the_batch() {
+        let ids: Vec<_> = (0..61).map(|i| format!("s-{i}")).collect();
+        let batches = batching::split(&ids, &[5; 61], false).unwrap();
+        assert_eq!(batches[1].len(), 1);
+        let first = &batches[0];
+        let payload = json!({
+            "kind":"translate", "baseVersionId":"v-1",
+            "segments":first.iter().map(|id| json!({"id":id,"text":"hello"})).collect::<Vec<_>>()
+        });
+        let patch = |id: &String| {
+            json!({
+                "segmentId":id,"before":"hello","after":"你好","reason":"translation","confidence":0.9
+            })
+        };
+        let mut result = json!({
+            "baseVersionId":"v-1","processedSegmentIds":first,
+            "patches":first.iter().take(59).map(patch).collect::<Vec<_>>()
+        });
+        let error = validate_batch_result(&payload, first, &result).unwrap_err();
+        assert_eq!(contracts::error_code(&error), "agent_batch_incomplete");
+        result["patches"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, patch(&first[59]));
+        validate_batch_result(&payload, first, &result).unwrap();
     }
 
     #[test]

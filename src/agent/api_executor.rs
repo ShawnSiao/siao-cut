@@ -108,7 +108,7 @@ fn execute_with(
         model_id: Some(model_id.clone()),
         api_key,
     };
-    let remote = remote_payload(payload)?;
+    let remote = remote_payload(payload.clone())?;
     let kind = remote
         .get("kind")
         .and_then(Value::as_str)
@@ -159,24 +159,48 @@ fn ai_error(error: crate::ai_services::error::AiError) -> anyhow::Error {
     anyhow!("{}: {}", error.code(), error)
 }
 
-pub(crate) fn remote_payload(payload: &Value) -> Result<Value> {
-    let mut remote = payload
-        .as_object()
-        .cloned()
+/// Canonical task shared by approval, the API and Codex. Keep the richer manual
+/// claim untouched. Applying this projection again at the API boundary is safe.
+pub(crate) fn remote_payload(mut payload: Value) -> Result<Value> {
+    let remote = payload
+        .as_object_mut()
         .ok_or_else(|| anyhow!("agent_output_invalid: Agent 任务载荷无效"))?;
     for forbidden in ["taskId", "projectId", "leaseId", "attemptCount"] {
         remote.remove(forbidden);
     }
-    let serialized = serde_json::to_string(&remote)?;
+    if remote.get("kind").and_then(Value::as_str) == Some("translate") {
+        // The batch's segments are the sole source of IDs. Keep line constraints
+        // and terminology, but never repeat IDs from other batches.
+        let context = remote
+            .get_mut("translationContext")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| anyhow!("agent_output_invalid: 翻译任务缺少翻译上下文"))?;
+        context.remove("segmentIds");
+        let segments = remote
+            .get_mut("segments")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| anyhow!("agent_batch_incomplete: 翻译任务缺少字幕段"))?;
+        for segment in segments {
+            let fields = segment
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("agent_output_invalid: 翻译任务字幕段无效"))?;
+            fields.retain(|key, value| match key.as_str() {
+                "id" | "text" | "start" | "end" => true,
+                "currentTranslation" | "translationStatus" => !value.is_null(),
+                _ => false,
+            });
+        }
+        remote.insert("runnerRequirements".into(), json!({
+            "patches": "Return exactly one translation patch per supplied segment, even when unchanged."
+        }));
+    }
+    let serialized = serde_json::to_string(&remote)?.to_ascii_lowercase();
     for forbidden in ["mediaPath", "databasePath", "apiKey", "credential"] {
-        if serialized
-            .to_ascii_lowercase()
-            .contains(&forbidden.to_ascii_lowercase())
-        {
+        if serialized.contains(&forbidden.to_ascii_lowercase()) {
             bail!("agent_output_invalid: AI 请求包含不允许的本机字段")
         }
     }
-    Ok(Value::Object(remote))
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -193,7 +217,7 @@ mod tests {
 
     #[test]
     fn remote_projection_removes_local_identifiers() {
-        let value = remote_payload(&json!({"taskId":"t","projectId":"p","leaseId":"l","attemptCount":2,"kind":"polish","segments":[{"id":"s","text":"safe"}]})).unwrap();
+        let value = remote_payload(json!({"taskId":"t","projectId":"p","leaseId":"l","attemptCount":2,"kind":"polish","segments":[{"id":"s","text":"safe"}]})).unwrap();
         assert!(value.get("taskId").is_none());
         assert!(value.get("projectId").is_none());
         assert_eq!(value["segments"][0]["text"], "safe");
@@ -231,8 +255,11 @@ mod tests {
             &target,
             &json!({
                 "taskId":"task-local","projectId":"project-local","leaseId":"lease-local",
-                "kind":"polish","baseVersionId":"v1",
-                "segments":[{"id":"s1","start":0,"end":1,"text":"safe subtitle"}]
+                "kind":"translate","baseVersionId":"v1","language":"en",
+                "translationContext":{"segmentIds":["s1","other-batch"],"targetLanguage":"en"},
+                "segments":[{"id":"s1","start":0,"end":1,"text":"safe subtitle",
+                    "sourceHash":"source-hash","words":[{"text":"word-level"}],
+                    "currentTranslation":"previous translation","translationStatus":"stale"}]
             }),
             &json!({"type":"object"}),
             &services,
@@ -243,6 +270,14 @@ mod tests {
         let request = server.finish();
         let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
         assert!(body.contains("safe subtitle"));
+        let wire: Value = serde_json::from_str(body).unwrap();
+        let prompt: Value =
+            serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            prompt["task"]["segments"][0]["currentTranslation"],
+            "previous translation"
+        );
+        assert_eq!(prompt["task"]["segments"][0]["translationStatus"], "stale");
         for forbidden in [
             "task-local",
             "project-local",
@@ -250,6 +285,9 @@ mod tests {
             "memory-only-secret",
             "mediaPath",
             "databasePath",
+            "source-hash",
+            "word-level",
+            "other-batch",
         ] {
             assert!(!body.contains(forbidden), "request body leaked {forbidden}");
         }

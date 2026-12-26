@@ -74,7 +74,7 @@ fn build_payload(db: &mut Connection, spec: &AiSendSpec) -> Result<Value> {
         )?;
         tasks::build_claim_payload(&tx, &project, &task)?
     };
-    api_executor::remote_payload(&payload)
+    api_executor::remote_payload(payload)
 }
 
 pub fn preview(db: &mut Connection, spec: AiSendSpec) -> Result<AiSendPreview> {
@@ -88,7 +88,7 @@ pub fn preview(db: &mut Connection, spec: AiSendSpec) -> Result<AiSendPreview> {
     }
     let target = configuration(&spec.target)?;
     let payload_json = serde_json::to_string(&payload)?;
-    let preview = AiSendPreview {
+    let mut preview = AiSendPreview {
         approval_id: new_id("approval"),
         payload_hash: format!("{:x}", Sha256::digest(payload_json.as_bytes())),
         receiver: target.receiver,
@@ -113,11 +113,13 @@ pub fn preview(db: &mut Connection, spec: AiSendSpec) -> Result<AiSendPreview> {
             .reduce(f64::max)
             .unwrap_or(0.),
         spec,
-        payload_json,
+        // Keep unconfirmed previews small. Persist the exact text only with the confirmed run.
+        payload_json: String::new(),
     };
     tx.execute("INSERT INTO ai_send_approvals(id,project_id,base_version_id,preview_json,created_at) VALUES(?1,?2,?3,?4,?5)",
         params![preview.approval_id, preview.spec.project_id, preview.spec.expected_version_id, serde_json::to_string(&preview)?, now()])?;
     tx.commit()?;
+    preview.payload_json = payload_json;
     Ok(preview)
 }
 
@@ -155,7 +157,7 @@ fn consume_with(
     enqueue: impl FnOnce(&mut Connection, &str, ExecutionTarget) -> Result<crate::model::AgentRun>,
 ) -> Result<(crate::model::AgentRun, bool)> {
     let mut tx = WriteTransaction::begin(db)?;
-    let preview = load(&tx, id)?;
+    let mut preview = load(&tx, id)?;
     let existing: Option<String> = tx.query_row(
         "SELECT run_id FROM ai_send_approvals WHERE id=?1",
         [id],
@@ -165,9 +167,13 @@ fn consume_with(
         return Ok((agent_runner::load(&tx, &run)?, false));
     }
     validate(&tx, &preview)?;
-    if serde_json::to_string(&build_payload(&mut tx, &preview.spec)?)? != preview.payload_json {
+    let actual = serde_json::to_string(&build_payload(&mut tx, &preview.spec)?)?;
+    if format!("{:x}", Sha256::digest(actual.as_bytes())) != preview.payload_hash
+        || (!preview.payload_json.is_empty() && actual != preview.payload_json)
+    {
         bail!("ai_approval_stale: 实际发送范围已变化，请重新预检并确认")
     }
+    preview.payload_json = actual;
     let task_id = if let Some(id) = preview.spec.task_id.clone() {
         let p = project::load(&tx, &preview.spec.project_id)?;
         let old = p
@@ -204,10 +210,10 @@ fn consume_with(
         )?
         .task_id
     };
-    let run = enqueue(&mut tx, &task_id, preview.spec.target)?;
+    let run = enqueue(&mut tx, &task_id, preview.spec.target.clone())?;
     tx.execute(
-        "UPDATE ai_send_approvals SET run_id=?2 WHERE id=?1 AND run_id IS NULL",
-        params![id, run.id],
+        "UPDATE ai_send_approvals SET run_id=?2,preview_json=?3 WHERE id=?1 AND run_id IS NULL",
+        params![id, run.id, serde_json::to_string(&preview)?],
     )?;
     tx.execute("UPDATE auto_workflows SET status='needs_agent',ai_authorized=1,updated_at=?2 WHERE agent_task_id=?1 AND status='awaiting_authorization'", params![task_id, now()])?;
     tx.commit()?;
@@ -228,18 +234,19 @@ fn for_run(db: &Connection, run_id: &str) -> Result<Option<AiSendPreview>> {
 pub(crate) fn payload_for_run(
     db: &Connection,
     run: &crate::model::AgentRun,
-    payload: &Value,
+    payload: Value,
 ) -> Result<Value> {
+    let payload = api_executor::remote_payload(payload)?;
     let Some(preview) = for_run(db, &run.id)? else {
-        return Ok(payload.clone());
+        return Ok(payload);
     };
     validate(db, &preview)?;
     if ExecutionTarget::from_run(run)? != preview.spec.target
-        || serde_json::to_string(&api_executor::remote_payload(payload)?)? != preview.payload_json
+        || serde_json::to_string(&payload)? != preview.payload_json
     {
         bail!("ai_approval_stale: 执行内容与已确认载荷不一致")
     }
-    Ok(serde_json::from_str(&preview.payload_json)?)
+    Ok(payload)
 }
 
 pub(crate) fn authorize_dispatch(
