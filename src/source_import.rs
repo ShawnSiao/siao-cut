@@ -1254,6 +1254,22 @@ fn parse_metadata_with_auth(
     tool: &ToolIdentity,
     auth: &SourceAuth,
 ) -> Result<SourcePreview> {
+    parse_metadata_with_page_check(
+        original_url,
+        metadata,
+        tool,
+        auth,
+        validate_public_https_url,
+    )
+}
+
+fn parse_metadata_with_page_check(
+    original_url: Url,
+    metadata: &Value,
+    tool: &ToolIdentity,
+    auth: &SourceAuth,
+    check_page: impl FnOnce(&str) -> Result<Url>,
+) -> Result<SourcePreview> {
     let source_type = metadata
         .get("_type")
         .and_then(Value::as_str)
@@ -1282,7 +1298,7 @@ fn parse_metadata_with_auth(
         .get("webpage_url")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("source_metadata_invalid: 缺少规范页面 URL"))?;
-    let webpage_url = validate_public_https_url(webpage_url)?;
+    let webpage_url = check_page(webpage_url)?;
     validate_selected_download_urls(metadata)?;
     let duration_seconds = metadata
         .get("duration")
@@ -1403,6 +1419,15 @@ fn selected_file_size(metadata: &Value) -> Option<u64> {
 }
 
 pub(crate) fn validate_public_https_url(input: &str) -> Result<Url> {
+    validate_https_url_with(input, |host, port| {
+        public_socket_addresses(host, port).map(|_| ())
+    })
+}
+
+fn validate_https_url_with(
+    input: &str,
+    check_host: impl FnOnce(&str, u16) -> Result<()>,
+) -> Result<Url> {
     let url = Url::parse(input).map_err(|_| anyhow!("source_url_invalid: URL 格式无效"))?;
     if url.scheme() != "https" {
         bail!("source_https_required: 只接受公开 HTTPS URL")
@@ -1415,7 +1440,7 @@ pub(crate) fn validate_public_https_url(input: &str) -> Result<Url> {
         .ok_or_else(|| anyhow!("source_url_invalid: URL 缺少主机名"))?
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    public_socket_addresses(&host, url.port_or_known_default().unwrap_or(443))?;
+    check_host(&host, url.port_or_known_default().unwrap_or(443))?;
     Ok(url)
 }
 
@@ -1967,16 +1992,21 @@ mod tests {
 
     #[test]
     fn source_import_accepts_x_single_video_metadata_for_confirmation() {
-        let original =
-            validate_public_https_url("https://x.com/example/status/2091959711423996249?s=20")
-                .unwrap();
+        // Only DNS is fixed. Exercise the same URL checks and metadata parsing offline.
+        let check_page = |input: &str| {
+            validate_https_url_with(input, |host, port| {
+                assert_eq!((host, port), ("x.com", 443));
+                public_socket_addresses("93.184.216.34", port).map(|_| ())
+            })
+        };
+        let original = check_page("https://x.com/example/status/2091959711423996249?s=20").unwrap();
         let arguments = inspection_arguments(&original);
         assert_eq!(
             arguments.last().map(String::as_str),
             Some("https://x.com/example/status/2091959711423996249?s=20")
         );
 
-        let preview = parse_metadata(
+        let preview = parse_metadata_with_page_check(
             original,
             &json!({
                 "_type": "video",
@@ -1987,6 +2017,8 @@ mod tests {
                 "webpage_url": "https://x.com/example/status/2091959711423996249"
             }),
             &tool(),
+            &SourceAuth::Anonymous,
+            check_page,
         )
         .unwrap();
 
