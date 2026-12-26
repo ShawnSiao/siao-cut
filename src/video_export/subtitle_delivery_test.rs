@@ -71,6 +71,7 @@ fn real_media_embeds_container_compatible_text_subtitle_tracks() {
             canvas_settings: Default::default(),
         })
         .unwrap()
+        .process
         .status()
         .unwrap();
         assert!(
