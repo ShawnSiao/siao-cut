@@ -75,6 +75,7 @@
 .creator-drawer-tabs button:nth-child(4) { margin-left: auto; }
 .creator-drawer-tabs button.active { background: var(--bg-control); color: var(--text-primary); box-shadow: inset 0 -2px var(--brand); }
 .creator-drawer-tabs button i { position: absolute; top: 2px; right: 2px; min-width: 18px; height: 18px; display: grid; place-items: center; border-radius: 999px; background: var(--warning); color: var(--bg-app); font-size: 12px; font-style: normal; }
+.stage-grid:has(.export-panel.embedded) { grid-template-rows: minmax(0, 42%) minmax(0, 1fr); }
 .creator-drawer-body { min-height: 0; flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; background: var(--bg-panel); }
 .creator-drawer .version-block { border-top: 0; padding: 14px; }
 .segment-list > .empty-list { grid-column: 1 / -1; margin: 0; background: var(--bg-panel); }

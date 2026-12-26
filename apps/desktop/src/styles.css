@@ -906,7 +906,15 @@ select:focus-visible { border-color: var(--focus-ring) !important; box-shadow: 0
 .creator-analysis { padding: 14px; }
 .export-panel.embedded { position: static !important; inset: auto !important; width: 100% !important; height: auto; min-height: 100%; border: 0; box-shadow: none; }
 .export-panel.embedded .export-panel-body { overflow: visible; }
-.export-panel.embedded .export-panel-header { padding-top: 16px; }
+.export-panel.embedded .export-panel-header { align-items: center; padding: 6px 12px; }
+.export-panel.embedded .export-panel-header h2 { margin: 0; font-size: 14px; }
+.export-panel.embedded .export-panel-header .ui-tooltip::after { left: auto; right: 0; transform: none; }
+.export-panel.embedded .export-panel-body { padding: 12px; }
+.export-panel.embedded .export-panel-actions { padding: 10px 12px; }
+.export-panel-actions > :not(button) { grid-column: 1 / -1; min-width: 0; margin: 0; }
+.export-panel-actions .export-confirm { font-size: 12px; line-height: 1.5; cursor: pointer; color: var(--text-secondary); }
+.export-panel-actions .export-confirm input { margin: 0; }
+.export-panel.embedded .export-group, .export-panel.embedded .export-group label { min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .export-panel.embedded .export-panel-actions { position: sticky; bottom: 0; z-index: 2; }
 .split-time-confirmation { display: flex; align-items: flex-start; gap: 7px; margin: 0; border: 1px solid var(--warning); border-radius: var(--radius-control); background: var(--warning-soft); padding: 8px; color: var(--warning); font-size: 12px; line-height: 1.5; }
 .creator-advanced-transcription { display: grid; gap: 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-button); background: var(--bg-panel-raised); padding: 12px; }
