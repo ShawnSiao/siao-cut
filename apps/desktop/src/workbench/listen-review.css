@@ -1,0 +1,32 @@
+.creator-quality .listen-review {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  grid-column: 1 / -1;
+  border-block: 1px solid var(--border-subtle);
+  padding-block: 9px;
+  font-size: 12px;
+}
+.listen-review header, .listen-sentence, .listen-actions, .listen-actions button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.listen-review header { justify-content: space-between; }
+.listen-review header span, .listen-sentence { color: var(--text-secondary); }
+.listen-sentence { min-width: 0; }
+.listen-sentence span:first-child { flex: none; color: var(--warning); }
+.listen-sentence span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.listen-actions button {
+  min-height: 30px;
+  justify-content: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  padding: 5px 9px;
+  color: var(--text-primary);
+  background: var(--bg-control);
+}
+.listen-actions button:nth-child(2) { flex: 1; color: var(--brand); }
+.listen-actions button:hover:enabled { border-color: var(--brand-border); }
+.listen-actions button:disabled { opacity: .4; }
+.listen-review small { color: var(--warning); }

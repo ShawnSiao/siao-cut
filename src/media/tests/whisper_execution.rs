@@ -70,3 +70,27 @@ fn background_candidates_reject_compressed_vad_timing_before_persistence() {
         assert!(error.to_string().contains("transcription_timing_invalid"));
     }
 }
+
+#[test]
+fn simplified_chinese_uses_a_local_prompt_only_on_request() {
+    for language in [Some("zh-Hans"), Some("zh"), Some("auto"), Some("en"), None] {
+        let cmd = whisper_command(
+            "whisper",
+            Path::new("model"),
+            Path::new("wav"),
+            Path::new("out"),
+            language,
+            None,
+        );
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let simplified = language == Some("zh-Hans");
+        assert_eq!(args.contains(&"--prompt"), simplified);
+        assert_eq!(
+            args.windows(2).find(|p| p[0] == "-l").map(|p| p[1]),
+            if simplified { Some("zh") } else { language }
+        );
+        if simplified {
+            assert!(args.last().unwrap().contains("简体中文"));
+        }
+    }
+}

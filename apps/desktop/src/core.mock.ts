@@ -742,7 +742,7 @@ export async function mockRun(args: string[]): Promise<CoreEnvelope> {
     if (mockProject.transcript.segments.length && !args.includes("--confirm-replace"))
       throw new Error("transcription_apply_confirmation_required: 重新生成字幕前必须明确确认替换当前字幕");
     const language = valueAfter("--language");
-    if (language === "en" || language === "zh") mockProject.transcript.sourceLanguage = language;
+    if (language === "en" || language === "zh" || language === "zh-Hans") mockProject.transcript.sourceLanguage = language === "zh-Hans" ? "zh" : language;
     if (args.includes("--confirm-replace")) {
       const versionId = `v-quick-${Date.now()}`;
       mockProject.versions.push({ id: versionId, reason: "whisper.cpp 本地转录", createdAt: new Date().toISOString() });

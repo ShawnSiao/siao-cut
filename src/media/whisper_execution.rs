@@ -88,7 +88,14 @@ fn whisper_command(
             "80",
         ]);
     }
-    if let Some(language) = language {
+    if language == Some("zh-Hans") {
+        command.args([
+            "-l",
+            "zh",
+            "--prompt",
+            "以下是简体中文的视频字幕，请使用简体中文和中文标点。",
+        ]);
+    } else if let Some(language) = language {
         command.args(["-l", language]);
     }
     command

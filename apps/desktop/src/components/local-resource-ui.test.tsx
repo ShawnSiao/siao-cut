@@ -75,6 +75,18 @@ describe("local resource setup", () => {
     expect(start).toBeEnabled();
     fireEvent.click(start);
     expect(onStart).toHaveBeenCalledOnce();
+    expect(screen.queryByText("可用空间")).not.toBeInTheDocument();
+
+    const measured = { ...configured, availableBytes: 2 * 1024 ** 3 };
+    view.rerender(<LocalResourceSetupDialog {...common} status={measured} selectedRoot={configured.root}/>);
+    expect(screen.getByText("可用空间")).toBeInTheDocument();
+    expect(screen.getByText("2.0 GB")).toBeInTheDocument();
+    view.rerender(<LocalResourceSetupDialog {...common} status={measured} selectedRoot={"W:\\Resources"}/>);
+    expect(screen.queryByText("2.0 GB")).not.toBeInTheDocument();
+    expect(screen.queryByText("已确认的保存位置")).not.toBeInTheDocument();
+    expect(start).toBeDisabled();
+    view.rerender(<LocalResourceSetupDialog {...common} status={{ ...configured, availableBytes: 0 }} selectedRoot=""/>);
+    expect(screen.getByText("0 MB")).toBeInTheDocument();
   });
 
   it("offers product-level fast standard and quality transcription profiles", () => {
@@ -122,7 +134,7 @@ describe("local resource setup", () => {
 
     expect(screen.getByText("基础媒体处理")).toBeInTheDocument();
     expect(screen.getByText("URL 导入")).toBeInTheDocument();
-    expect(screen.getByText("本地转录")).toBeInTheDocument();
+    expect(screen.getByText("本地转写")).toBeInTheDocument();
     expect(screen.getByText("说话人识别")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "释放无用空间" }));
     expect(onCleanup).toHaveBeenCalledOnce();
