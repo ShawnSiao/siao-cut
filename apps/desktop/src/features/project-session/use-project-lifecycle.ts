@@ -4,10 +4,11 @@ import type { Project } from "../../types";
 import type { useProjectSession } from "./use-project-session";
 
 type Session = Pick<ReturnType<typeof useProjectSession>, "projectRef" | "activeProjectIdRef" | "beginProjectLoad" | "isCurrentProjectLoad" | "setProject" | "updateProjectSummary">;
+type ProjectMedia = { mediaUrl: string | null; waveformUrl: string | null; warning?: string | null };
 interface Events {
   reset: () => void;
-  prepareMedia: (project: Project) => Promise<{ mediaUrl: string | null; waveformUrl: string | null }>;
-  mediaReady: (project: Project, media: { mediaUrl: string | null; waveformUrl: string | null }) => void;
+  prepareMedia: (project: Project) => Promise<ProjectMedia>;
+  mediaReady: (project: Project, media: ProjectMedia) => void;
   projectReady: (project: Project, sequence: number, opening: boolean) => Promise<void>;
 }
 

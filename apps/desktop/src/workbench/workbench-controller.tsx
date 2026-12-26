@@ -7,7 +7,7 @@ import { JobFailureDetails } from "../components/job-failure";
 import { Button,Dialog,IconButton,StatusBadge } from "../components/ui";
 import { AudioQualityPanel,PatchReviewCard,RuntimeChecklist,SegmentRow,SpeakerTrackPanel,SpeechInsightsPanel,TranscriptionReviewPanel } from "../components/workbench-panels";
 import { agentReviewClient } from "../domains/agent-review-client";
-import { authorizeArtifact,authorizeMedia,pickMedia } from "../domains/desktop-platform-client";
+import { authorizeMedia,pickMedia } from "../domains/desktop-platform-client";
 import { exportRuntimeClient } from "../domains/export-runtime-client";
 import { projectSessionClient } from "../domains/project-session-client";
 import { isValidAgentIdentity,useAiReviewSession } from "../features/ai-assistance/use-ai-review-session";
@@ -239,14 +239,9 @@ function WorkbenchController() {
         { projectRef, activeProjectIdRef, beginProjectLoad, isCurrentProjectLoad, setProject, updateProjectSummary },
         {
             reset: resetProjectScopedState,
-            prepareMedia: async (next) => {
-                const [mediaUrl, waveformUrl] = await Promise.all([
-                    authorizeArtifact(next.id, "preview").then((preview) => preview ?? authorizeMedia(next.id)),
-                    authorizeArtifact(next.id, "waveform"),
-                ]);
-                return { mediaUrl, waveformUrl };
-            },
+            prepareMedia: (next) => resolveImportedProjectMedia(next.id),
             mediaReady: (next, media) => {
+                if (media.warning) setNotice(tr("app.preview.reopenUnavailable"));
                 videoRef.current?.pause();
                 setPlayback({ playing: false, currentTime: 0, duration: next.media.durationSeconds ?? 0 });
                 setMediaUrl(media.mediaUrl); setWaveformUrl(media.waveformUrl);

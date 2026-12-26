@@ -38,6 +38,54 @@ pub fn load(db: &Connection, project_id: &str) -> Result<Option<MediaArtifacts>>
     .map_err(Into::into)
 }
 
+fn cached_preview(
+    db: &Connection,
+    project: &crate::model::Project,
+    current_version: &str,
+) -> Result<Option<MediaArtifacts>> {
+    let Some(existing) = load(db, &project.id)? else {
+        return Ok(None);
+    };
+    let present = |path: &str| Path::new(path).is_file();
+    if existing.status != "ready"
+        || existing.source_sha256 != project.media.sha256
+        || !existing.proxy_path.as_deref().is_some_and(present)
+        || existing
+            .waveform_path
+            .as_deref()
+            .is_some_and(|path| !present(path))
+        || !existing.thumbnails.iter().all(|path| present(path))
+    {
+        return Ok(None);
+    }
+
+    // Previews depend on the original streams, canvas and duration for thumbnail spacing.
+    // Check the producing snapshot on a version change, without rebinding its provenance.
+    let compatible: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM media_artifacts a
+            JOIN versions v ON v.project_id=a.project_id AND v.id=a.base_version_id
+            WHERE a.project_id=?1 AND a.status='ready' AND (
+                a.base_version_id=?2 OR (
+                    a.generation_id IS NOT NULL AND json_valid(v.snapshot_json)
+                    AND json_extract(v.snapshot_json,'$.canvasSettings.aspectRatio')=?3
+                    AND json_extract(v.snapshot_json,'$.canvasSettings.framing')=?4
+                    AND json_extract(v.snapshot_json,'$.media.durationSeconds') IS ?5
+                )
+            )
+        )",
+        params![
+            &project.id,
+            current_version,
+            project.canvas_settings.aspect_ratio.as_str(),
+            project.canvas_settings.framing.as_str(),
+            project.media.duration_seconds,
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(compatible.then_some(existing))
+}
+
 pub fn prepare(db: &mut Connection, project_id: &str) -> Result<MediaArtifacts> {
     let project = project::load(db, project_id)?;
     let base_version_id = project
@@ -57,21 +105,7 @@ pub fn prepare(db: &mut Connection, project_id: &str) -> Result<MediaArtifacts> 
     fs::create_dir_all(&project_dir)?;
     let artifact_dir = project_dir.join("preview");
     recover_preview_publication(db, project_id, &project_dir, &artifact_dir)?;
-    if let Some(existing) = load(db, project_id)?
-        && existing.status == "ready"
-        && existing.source_sha256 == source_hash
-        && db
-            .query_row(
-                "SELECT base_version_id=?2 FROM media_artifacts WHERE project_id=?1",
-                params![project_id, &base_version_id],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap_or(false)
-        && existing
-            .proxy_path
-            .as_deref()
-            .is_some_and(|path| Path::new(path).is_file())
-    {
+    if let Some(existing) = cached_preview(db, &project, &base_version_id)? {
         return Ok(existing);
     }
 
@@ -748,6 +782,63 @@ mod tests {
 
         assert_eq!(fs::read(target.join("proxy.mp4")).unwrap(), b"new");
         assert!(backup.is_dir());
+    }
+
+    #[test]
+    fn subtitle_changes_reuse_complete_previews_but_changed_media_or_missing_files_do_not() {
+        let temp = tempdir().unwrap();
+        let media = temp.path().join("source.wav");
+        let proxy = temp.path().join("proxy.mp4");
+        let wave = temp.path().join("waveform.png");
+        let thumb = temp.path().join("thumb.jpg");
+        for path in [&media, &proxy, &wave, &thumb] {
+            fs::write(path, b"fixture").unwrap();
+        }
+        let mut db = crate::db::open_at(&temp.path().join("cache.db")).unwrap();
+        let id = project::create(&mut db, &media, None).unwrap().id;
+        let segment = project::add_segment(&mut db, &id, 0.0, 1.0, "before".into(), None).unwrap();
+        let original = project::load(&db, &id).unwrap();
+        db.execute(
+            "INSERT INTO media_artifacts(
+                 project_id,status,proxy_path,waveform_path,thumbnails_json,source_sha256,
+                 updated_at,base_version_id,generation_id
+             ) VALUES(?1,'ready',?2,?3,?4,?5,'now',?6,'committed')",
+            params![
+                &id,
+                proxy.to_string_lossy(),
+                wave.to_string_lossy(),
+                json!([thumb]).to_string(),
+                &original.media.sha256,
+                &original.history.current_version_id
+            ],
+        )
+        .unwrap();
+        let hit = |db: &Connection, p: &crate::model::Project| {
+            cached_preview(db, p, p.history.current_version_id.as_deref().unwrap())
+                .unwrap()
+                .is_some()
+        };
+        assert!(hit(&db, &original));
+        project::edit_segment(&mut db, &id, &segment.id, "after".into()).unwrap();
+        let mut edited = project::load(&db, &id).unwrap();
+        assert_ne!(
+            original.history.current_version_id,
+            edited.history.current_version_id
+        );
+        assert!(hit(&db, &edited));
+        for path in [&proxy, &wave, &thumb] {
+            fs::remove_file(path).unwrap();
+            assert!(!hit(&db, &edited));
+            fs::write(path, b"fixture").unwrap();
+        }
+        edited.media.duration_seconds = Some(45.0);
+        assert!(!hit(&db, &edited));
+        edited.media.duration_seconds = original.media.duration_seconds;
+        edited.canvas_settings.aspect_ratio = crate::model::CanvasAspectRatio::Vertical;
+        assert!(!hit(&db, &edited));
+        edited.canvas_settings = original.canvas_settings;
+        edited.media.sha256 = "different".into();
+        assert!(!hit(&db, &edited));
     }
 
     #[test]
