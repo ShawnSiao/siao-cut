@@ -1536,6 +1536,12 @@ export async function mockEditingRequest(request: import("./generated/core-contr
   const segment = d.field === "source" ? project.transcript.segments.find((s) => s.id === d.segmentId) : project.translations[d.field.slice(12)]?.segments.find((s) => s.segmentId === d.segmentId);
   if (!segment || segment.text !== d.baseText) return fail("editing_content_conflict", "字幕已变化，请核对草稿");
   if (!d.text.trim()) return fail("editing_text_empty", "字幕文本不能为空");
+  if (d.field === "source" && segment.text === d.text && project.history.currentVersionId) {
+    const receipt = { mutationId: request.edit.mutationId, projectId: d.projectId, versionId: project.history.currentVersionId, segmentId: d.segmentId, field: d.field, text: d.text, history: project.history, version: null, changedDomains: [] };
+    updateJournal(true);
+    previewReceipts.set(key, { request: raw, receipt });
+    return ok({ editReceipt: receipt });
+  }
   recordMockSnapshot(); segment.text = d.text;
   if (d.field === "source") markTextDependentsStale(project, [d.segmentId]);
   else {

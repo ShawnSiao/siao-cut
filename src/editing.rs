@@ -291,9 +291,10 @@ pub fn save(db: &mut Connection, edit: &SaveEdit) -> Result<EditReceipt> {
     if current != d.base_text {
         bail!("editing_content_conflict: 字幕已变化，本地草稿已保留")
     }
-    if d.field == "source" {
-        project::edit_segment_in_transaction(&tx, &d.project_id, &d.segment_id, &d.text)?;
+    let changed = if d.field == "source" {
+        project::edit_segment_in_transaction(&tx, &d.project_id, &d.segment_id, &d.text)?
     } else {
+        // Reconfirming an unchanged translation can still update its source binding.
         translation::edit_segment_in_transaction(
             &tx,
             &d.project_id,
@@ -301,28 +302,46 @@ pub fn save(db: &mut Connection, edit: &SaveEdit) -> Result<EditReceipt> {
             &d.field[12..],
             &d.text,
         )?;
-    }
-    let group = format!(
-        "{}:{}:{}:{}",
-        d.session_id, d.segment_id, d.field, edit.group_id
-    );
-    let version = project::snapshot_with_group(&tx, &d.project_id, "编辑字幕", Some(&group))?;
+        true
+    };
+    let version = if changed {
+        let group = format!(
+            "{}:{}:{}:{}",
+            d.session_id, d.segment_id, d.field, edit.group_id
+        );
+        Some(project::snapshot_with_group(
+            &tx,
+            &d.project_id,
+            "编辑字幕",
+            Some(&group),
+        )?)
+    } else {
+        None
+    };
+    let history = project::history_status(&tx, &d.project_id)?;
     let receipt = EditReceipt {
         mutation_id: edit.mutation_id.clone(),
         project_id: d.project_id.clone(),
-        version_id: version.id.clone(),
-        history: Some(project::history_status(&tx, &d.project_id)?),
-        version: Some(version),
+        version_id: history
+            .current_version_id
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("editing_version_conflict: 项目缺少当前版本"))?,
+        history: Some(history),
+        version,
         segment_id: d.segment_id.clone(),
         field: d.field.clone(),
         text: d.text.clone(),
-        changed_domains: vec![
-            "transcript".into(),
-            "translations".into(),
-            "history".into(),
-            "quality".into(),
-            "edits".into(),
-        ],
+        changed_domains: if changed {
+            vec![
+                "transcript".into(),
+                "translations".into(),
+                "history".into(),
+                "quality".into(),
+                "edits".into(),
+            ]
+        } else {
+            vec![]
+        },
     };
     discard(&tx, d)?;
     tx.execute("INSERT INTO editing_receipts(project_id,mutation_id,request_json,response_json) VALUES(?1,?2,?3,?4)", params![d.project_id,edit.mutation_id,raw,serde_json::to_string(&receipt)?])?;

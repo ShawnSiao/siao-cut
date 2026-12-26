@@ -6,6 +6,14 @@ import { sampleProject } from "../../mock";
 import { applyEditReceipt,useProjectSession } from "./use-project-session";
 
 describe("project session projections", () => {
+  it("keeps translations and timeline unchanged for an acknowledged no-op", () => {
+    const segment = sampleProject.transcript.segments[0];
+    expect(applyEditReceipt(sampleProject, {
+      mutationId: "same", projectId: sampleProject.id, segmentId: segment.id,
+      field: "source", text: segment.text, versionId: sampleProject.history.currentVersionId!,
+      changedDomains: [], history: sampleProject.history, version: null,
+    })).toBe(sampleProject);
+  });
   it("rejects a late full-project response after navigation changed the active project", () => {
     const {result} = renderHook(() => useProjectSession());
     act(() => {result.current.activeProjectIdRef.current=sampleProject.id;result.current.setProject(sampleProject);});

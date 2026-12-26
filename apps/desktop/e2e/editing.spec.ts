@@ -12,6 +12,18 @@ test("autosaves consecutive transcript rows without a global busy lock", async (
   await expect(rows.nth(1).getByRole("textbox").first()).toHaveValue("第二段自动保存");
 });
 
+test("correcting an empty subtitle clears the failed save without a retry", async ({ page }) => {
+  await page.goto("/");
+  const row = page.locator(".segment-row").first();
+  const editor = row.getByRole("textbox").first();
+  await editor.fill("");
+  await expect(page.getByText(/字幕文本不能为空/)).toBeVisible();
+  await editor.fill("校对后的第一句。");
+  await expect(row.locator(".field-save-status").first()).toHaveText("已保存");
+  await expect(page.getByText(/字幕文本不能为空/)).toHaveCount(0);
+  await expect(editor).toHaveValue("校对后的第一句。");
+});
+
 test("keeps the local draft when another client edits the same segment", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator(".segment-row").first()).toBeVisible();

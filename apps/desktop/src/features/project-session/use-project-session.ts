@@ -13,7 +13,7 @@ export function projectSummary(project: Project): ProjectSummary {
 
 /** Apply only acknowledged text; unrelated rows and read models retain their identity. */
 export function applyEditReceipt(project: Project, receipt: EditReceipt): Project {
-  if (project.id !== receipt.projectId) return project;
+  if (project.id !== receipt.projectId || !receipt.changedDomains.length) return project;
   const source = receipt.field === "source";
   const transcript = source ? {
     ...project.transcript, segments: project.transcript.segments.map((segment) =>
@@ -75,7 +75,8 @@ export function useProjectSession() {
     } finally { pageInFlight.current = false; setProjectPageLoading(false); }
   };
   const acknowledgeEdit = useCallback(async (receipt: EditReceipt) => {
-    // Invalidate any load started before this acknowledgment, including background refreshes.
+    if (!receipt.changedDomains.length) return;
+    // A changed project supersedes reads started before the acknowledgment.
     invalidateProjectLoads(receipt.projectId);
     const current = projectRef.current;
     if (!current || current.id !== receipt.projectId) return;

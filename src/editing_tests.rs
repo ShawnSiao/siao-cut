@@ -358,3 +358,60 @@ fn transcription_review_is_owned_version_checked_and_idempotent() {
             .contains("editing_version_conflict")
     );
 }
+
+#[test]
+fn unchanged_source_preserves_version_translation_cut_and_newer_drafts() {
+    let temp = tempdir().unwrap();
+    let mut db = db::open_at(&temp.path().join("same.db")).unwrap();
+    let mut edit = fixture(&mut db, &temp.path().join("audio.wav"));
+    let pid = edit.draft.project_id.clone();
+    let sid = edit.draft.segment_id.clone();
+    let now = crate::util::now();
+    db.execute("INSERT INTO translations(project_id,language,status,updated_at,glossary_version) VALUES(?1,'en','current',?2,0)", rusqlite::params![pid, now]).unwrap();
+    db.execute("INSERT INTO translation_segments(project_id,language,segment_id,text,source_hash,status,updated_at) VALUES(?1,'en',?2,'Before',?3,'current',?4)", rusqlite::params![pid,sid,crate::translation::source_hash("before"),now]).unwrap();
+    db.execute("INSERT INTO edits(id,project_id,kind,status,segment_id,start_seconds,end_seconds,reason,created_at) VALUES('wc',?1,'word_cut','applied',?2,0.2,0.5,'test',?3)", rusqlite::params![pid,sid,now]).unwrap();
+    edit.draft.text.clone_from(&edit.draft.base_text);
+    let before = project::load(&db, &pid).unwrap();
+    assert_eq!(before.edits[0].status, "applied");
+    assert_eq!(before.translations["en"].segments[0].status, "current");
+    for revision in 1..=4 {
+        edit.draft.revision = revision;
+        edit.mutation_id = format!("noop-{revision}");
+        journal(&db, &edit.draft).unwrap();
+        if revision == 4 {
+            let mut newer = edit.draft.clone();
+            newer.revision += 1;
+            newer.text = "typing".into();
+            journal(&db, &newer).unwrap();
+        }
+        let r = save(&mut db, &edit).unwrap();
+        assert!(r.version.is_none() && r.changed_domains.is_empty());
+        assert_eq!(Some(&r.version_id), edit.expected_version_id.as_ref());
+        assert_eq!(save(&mut db, &edit).unwrap().version_id, r.version_id);
+        assert_eq!(list(&db, &pid).unwrap().len(), usize::from(revision == 4));
+    }
+    project::edit_segment(&mut db, &pid, &sid, "before".into()).unwrap();
+    let after = project::load(&db, &pid).unwrap();
+    assert_eq!(
+        after.history.current_version_id,
+        before.history.current_version_id
+    );
+    assert_eq!(after.versions.len(), before.versions.len());
+    assert_eq!(after.edits[0].status, "applied");
+    assert_eq!(after.translations["en"].segments[0].status, "current");
+    edit.mutation_id = "invalid-base".into();
+    edit.draft.base_text = "old".into();
+    assert!(
+        save(&mut db, &edit)
+            .unwrap_err()
+            .to_string()
+            .contains("editing_content_conflict")
+    );
+    edit.expected_version_id = Some("stale".into());
+    assert!(
+        save(&mut db, &edit)
+            .unwrap_err()
+            .to_string()
+            .contains("editing_version_conflict")
+    );
+}

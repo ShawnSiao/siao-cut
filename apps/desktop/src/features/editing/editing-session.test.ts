@@ -106,3 +106,23 @@ it("replaces a busy message with a later content conflict", async () => {
   expect(session.state(key)?.status).toBe("conflict");
   expect(saveErrorMessage(session.state(key)!,true)).toContain("当前内容已变化");session.disposeTimers();
 });
+
+it.each(["", "  "])("allows correcting rejected blank text %j without replaying it", async (blank) => {
+  vi.useFakeTimers();
+  const requests: SaveEdit[] = [];
+  const { session, key } = setup({ save: async (edit) => {
+    requests.push(edit);
+    if (!edit.draft.text.trim()) throw Object.assign(new Error("empty"), { code: "editing_text_empty" });
+    return receipt(edit);
+  } });
+  await Promise.resolve();
+  session.change(key, blank);
+  await vi.advanceTimersByTimeAsync(800);
+  expect(session.state(key)).toMatchObject({ status: "failed", journaled: true });
+  session.change(key, "已修正");
+  await session.flush();
+  expect(requests.map(r => r.draft.text)).toEqual([blank, "已修正"]);
+  expect(requests[1].mutationId).not.toBe(requests[0].mutationId);
+  expect(session.state(key)).toMatchObject({ status: "saved", currentText: "已修正" });
+  session.disposeTimers();
+});

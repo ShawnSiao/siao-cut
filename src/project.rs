@@ -852,9 +852,11 @@ pub fn edit_segment(
     if text.trim().is_empty() {
         bail!("字幕文本不能为空")
     }
-    mutate_with_snapshot(db, project_id, "编辑原文", |tx| {
-        edit_segment_in_transaction(tx, project_id, segment_id, &text)
-    })?;
+    let tx = crate::write_transaction::WriteTransaction::begin(db)?;
+    if edit_segment_in_transaction(&tx, project_id, segment_id, &text)? {
+        snapshot_in_transaction(&tx, project_id, "编辑原文")?;
+    }
+    tx.commit()?;
     select_segments(db, project_id)?
         .into_iter()
         .find(|segment| segment.id == segment_id)
@@ -866,13 +868,13 @@ pub(crate) fn edit_segment_in_transaction(
     project_id: &str,
     segment_id: &str,
     text: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let count = tx.execute(
-        "UPDATE segments SET text=?3 WHERE id=?1 AND project_id=?2",
+        "UPDATE segments SET text=?3 WHERE id=?1 AND project_id=?2 AND text<>?3",
         params![segment_id, project_id, &text],
     )?;
     if count == 0 {
-        bail!("字幕段不存在：{segment_id}")
+        return Ok(false);
     }
     translation::invalidate_segments(tx, project_id, &[segment_id])?;
     tx.execute(
@@ -883,7 +885,7 @@ pub(crate) fn edit_segment_in_transaction(
             "UPDATE edits SET status='restored' WHERE project_id=?1 AND segment_id=?2 AND kind='word_cut' AND status='applied'",
             params![project_id, segment_id],
         )?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn replace_all(
