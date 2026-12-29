@@ -41,3 +41,27 @@ test("previews burned subtitles and exposes embedded or sidecar delivery", async
   await panel.getByLabel("字幕交付方式").selectOption("sidecar-vtt");
   await expect(panel.getByText(/同名 UTF-8 字幕文件/)).toBeVisible();
 });
+
+test("shows the full-video decision beside export at minimum window size", async ({ page }) => {
+  await page.setViewportSize({ width: 1080, height: 720 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "更多命令" }).click();
+  await page.getByRole("menuitem", { name: "重新定位原片" }).click();
+  await expect(page.getByText("已重新定位原片；内容哈希与项目记录一致。")).toBeVisible();
+  await page.getByRole("tab", { name: "导出" }).click();
+  const panel = page.getByRole("tabpanel", { name: "导出" });
+  const decision = panel.getByRole("checkbox", { name: "确认导出未剪切的完整视频" });
+  const video = panel.getByRole("button", { name: "导出视频" });
+  await expect(decision).toBeInViewport({ ratio: 1 });
+  const format = panel.getByRole("combobox", { name: "导出格式" });
+  const formatBox = await format.boundingBox();
+  const actionsBox = await panel.locator(".export-panel-actions").boundingBox();
+  expect(formatBox!.y + formatBox!.height).toBeLessThanOrEqual(actionsBox!.y);
+  expect(await panel.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  await expect(video).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "导出字幕" })).toBeEnabled();
+  await decision.check();
+  await expect(video).toBeEnabled();
+  await decision.uncheck();
+  await expect(video).toBeDisabled();
+});

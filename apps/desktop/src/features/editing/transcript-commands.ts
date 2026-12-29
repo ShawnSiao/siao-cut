@@ -78,8 +78,8 @@ export function createTranscriptCommands({project, selected, selectedWords, acti
         setNotice(tr("app.s0208"));
     });
     const navigateHistory = (action: "undo" | "redo") => project && withBusy(action === "undo" ? tr("app.s0209") : tr("app.s0210"), async () => {
-        const envelope = await editing.mutate(project.id, { kind: action });
-        if (!envelope.project)
+        const envelope = await editing.mutate(project.id, { kind: "move_history", undo: action === "undo" });
+        if (!envelope.versionId)
             throw new Error(tr("app.s0211"));
         await Promise.all([refreshProject(project.id, true), refreshSpeakerTrack(project.id), refreshTranscription(project.id)]);
         setNotice(action === "undo" ? tr("app.s0212") : tr("app.s0213"));

@@ -8,6 +8,8 @@ use crate::{
     write_transaction::WriteTransaction,
 };
 use anyhow::{Result, anyhow, bail};
+#[path = "ai_approval_batches.rs"]
+mod batches;
 #[path = "ai_approval_target.rs"]
 mod target;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -18,8 +20,14 @@ use target::configuration;
 pub fn execute(db: &mut Connection, request: AiApprovalRequest) -> Result<Value> {
     match request {
         AiApprovalRequest::Preview { spec } => Ok(json!({"aiSendPreview": preview(db, spec)?})),
-        AiApprovalRequest::Execute { approval_id } => {
-            let (run, launch) = consume(db, &approval_id)?;
+        AiApprovalRequest::Execute {
+            approval_id,
+            max_new_batches,
+        } => {
+            let (run, launch) =
+                consume_with(db, &approval_id, max_new_batches, |db, task, target| {
+                    agent_runner::enqueue_with_execution(db, task, None, target)
+                })?;
             let run = if launch {
                 agent_runner::launch_queued_run(db, &run.id, None)?
             } else {
@@ -31,14 +39,13 @@ pub fn execute(db: &mut Connection, request: AiApprovalRequest) -> Result<Value>
 }
 
 fn build_payload(db: &mut Connection, spec: &AiSendSpec) -> Result<Value> {
-    let project = project::load(db, &spec.project_id)?;
+    let project = project::load_workspace(db, &spec.project_id)?;
     if project.history.current_version_id.as_deref() != Some(&spec.expected_version_id) {
         bail!("ai_approval_stale: 项目版本已变化，请重新预检并确认")
     }
-    let payload = if let Some(id) = &spec.task_id {
-        let task = project
-            .tasks
-            .iter()
+    if let Some(id) = &spec.task_id {
+        let task = project::select_tasks(db, &spec.project_id)?
+            .into_iter()
             .find(|task| &task.id == id)
             .ok_or_else(|| anyhow!("ai_approval_stale: 授权任务不存在"))?;
         if task.kind != spec.kind
@@ -49,37 +56,21 @@ fn build_payload(db: &mut Connection, spec: &AiSendSpec) -> Result<Value> {
             bail!("ai_approval_stale: 任务范围或状态已变化，请重新预检")
         }
         if task.base_version_id == project.history.current_version_id {
-            tasks::build_claim_payload(db, &project, task)?
-        } else {
-            let mut tx = WriteTransaction::begin(db)?;
-            let fresh = tasks::create_for_workflow(
-                &mut tx,
-                &spec.project_id,
-                &spec.kind,
-                spec.language.clone(),
-                task.workflow_id.as_deref(),
-                &spec.instruction_locale,
-            )?;
-            tasks::build_claim_payload(&tx, &project, &fresh)?
+            return api_executor::remote_payload(tasks::build_claim_payload(db, &project, &task)?);
         }
-    } else {
-        // Reuse the real builder, but roll back the temporary task and all events.
-        let mut tx = WriteTransaction::begin(db)?;
-        let task = tasks::create_with_locale(
-            &mut tx,
-            &spec.project_id,
-            &spec.kind,
-            spec.language.clone(),
-            &spec.instruction_locale,
-        )?;
-        tasks::build_claim_payload(&tx, &project, &task)?
-    };
-    api_executor::remote_payload(&payload)
+    }
+    api_executor::remote_payload(tasks::preview_claim_payload(
+        db,
+        &project,
+        &spec.kind,
+        spec.language.clone(),
+        &spec.instruction_locale,
+    )?)
 }
 
 pub fn preview(db: &mut Connection, spec: AiSendSpec) -> Result<AiSendPreview> {
     let mut tx = WriteTransaction::begin(db)?;
-    let payload = build_payload(&mut tx, &spec)?;
+    let mut payload = build_payload(&mut tx, &spec)?;
     let segments = payload["segments"]
         .as_array()
         .ok_or_else(|| anyhow!("invalid_request: 字幕为空"))?;
@@ -87,10 +78,22 @@ pub fn preview(db: &mut Connection, spec: AiSendSpec) -> Result<AiSendPreview> {
         bail!("invalid_request: 字幕为空")
     }
     let target = configuration(&spec.target)?;
-    let payload_json = serde_json::to_string(&payload)?;
-    let preview = AiSendPreview {
+    let payload_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?));
+    let batches = batches::plan(&spec, segments)?;
+    let (reuse_from_run, reused_batch_count) =
+        batches::reusable_prefix(&tx, &spec, &payload_hash, &target.revision, &batches)?;
+    let skipped: usize = batches
+        .iter()
+        .take(reused_batch_count as usize)
+        .map(Vec::len)
+        .sum();
+    let segments = &segments[skipped..];
+    let mut preview = AiSendPreview {
         approval_id: new_id("approval"),
-        payload_hash: format!("{:x}", Sha256::digest(payload_json.as_bytes())),
+        payload_hash,
+        batch_count: batches.len().try_into()?,
+        reused_batch_count,
+        reuse_from_run,
         receiver: target.receiver,
         endpoint: target.endpoint,
         model: target.model,
@@ -113,11 +116,16 @@ pub fn preview(db: &mut Connection, spec: AiSendSpec) -> Result<AiSendPreview> {
             .reduce(f64::max)
             .unwrap_or(0.),
         spec,
-        payload_json,
+        // Keep unconfirmed previews small. Persist the exact text only with the confirmed run.
+        payload_json: String::new(),
     };
     tx.execute("INSERT INTO ai_send_approvals(id,project_id,base_version_id,preview_json,created_at) VALUES(?1,?2,?3,?4,?5)",
         params![preview.approval_id, preview.spec.project_id, preview.spec.expected_version_id, serde_json::to_string(&preview)?, now()])?;
     tx.commit()?;
+    if skipped > 0 {
+        payload["segments"].as_array_mut().unwrap().drain(..skipped);
+    }
+    preview.payload_json = serde_json::to_string(&payload)?;
     Ok(preview)
 }
 
@@ -143,19 +151,14 @@ fn validate(db: &Connection, preview: &AiSendPreview) -> Result<()> {
     Ok(())
 }
 
-fn consume(db: &mut Connection, id: &str) -> Result<(crate::model::AgentRun, bool)> {
-    consume_with(db, id, |db, task, target| {
-        agent_runner::enqueue_with_execution(db, task, None, target)
-    })
-}
-
 fn consume_with(
     db: &mut Connection,
     id: &str,
+    max_new_batches: Option<u32>,
     enqueue: impl FnOnce(&mut Connection, &str, ExecutionTarget) -> Result<crate::model::AgentRun>,
 ) -> Result<(crate::model::AgentRun, bool)> {
     let mut tx = WriteTransaction::begin(db)?;
-    let preview = load(&tx, id)?;
+    let mut preview = load(&tx, id)?;
     let existing: Option<String> = tx.query_row(
         "SELECT run_id FROM ai_send_approvals WHERE id=?1",
         [id],
@@ -165,9 +168,21 @@ fn consume_with(
         return Ok((agent_runner::load(&tx, &run)?, false));
     }
     validate(&tx, &preview)?;
-    if serde_json::to_string(&build_payload(&mut tx, &preview.spec)?)? != preview.payload_json {
+    if max_new_batches.is_some_and(|limit| {
+        preview
+            .batch_count
+            .saturating_sub(preview.reused_batch_count)
+            > limit
+    }) {
+        bail!("ai_batch_budget_exceeded: 本次发送超过批次上限，未发出请求")
+    }
+    let actual = serde_json::to_string(&build_payload(&mut tx, &preview.spec)?)?;
+    if format!("{:x}", Sha256::digest(actual.as_bytes())) != preview.payload_hash
+        || (!preview.payload_json.is_empty() && actual != preview.payload_json)
+    {
         bail!("ai_approval_stale: 实际发送范围已变化，请重新预检并确认")
     }
+    preview.payload_json = actual;
     let task_id = if let Some(id) = preview.spec.task_id.clone() {
         let p = project::load(&tx, &preview.spec.project_id)?;
         let old = p
@@ -204,10 +219,11 @@ fn consume_with(
         )?
         .task_id
     };
-    let run = enqueue(&mut tx, &task_id, preview.spec.target)?;
+    let run = enqueue(&mut tx, &task_id, preview.spec.target.clone())?;
+    batches::seed(&tx, &preview, &run)?;
     tx.execute(
-        "UPDATE ai_send_approvals SET run_id=?2 WHERE id=?1 AND run_id IS NULL",
-        params![id, run.id],
+        "UPDATE ai_send_approvals SET run_id=?2,preview_json=?3 WHERE id=?1 AND run_id IS NULL",
+        params![id, run.id, serde_json::to_string(&preview)?],
     )?;
     tx.execute("UPDATE auto_workflows SET status='needs_agent',ai_authorized=1,updated_at=?2 WHERE agent_task_id=?1 AND status='awaiting_authorization'", params![task_id, now()])?;
     tx.commit()?;
@@ -228,18 +244,19 @@ fn for_run(db: &Connection, run_id: &str) -> Result<Option<AiSendPreview>> {
 pub(crate) fn payload_for_run(
     db: &Connection,
     run: &crate::model::AgentRun,
-    payload: &Value,
+    payload: Value,
 ) -> Result<Value> {
+    let payload = api_executor::remote_payload(payload)?;
     let Some(preview) = for_run(db, &run.id)? else {
-        return Ok(payload.clone());
+        return Ok(payload);
     };
     validate(db, &preview)?;
     if ExecutionTarget::from_run(run)? != preview.spec.target
-        || serde_json::to_string(&api_executor::remote_payload(payload)?)? != preview.payload_json
+        || serde_json::to_string(&payload)? != preview.payload_json
     {
         bail!("ai_approval_stale: 执行内容与已确认载荷不一致")
     }
-    Ok(serde_json::from_str(&preview.payload_json)?)
+    Ok(payload)
 }
 
 pub(crate) fn authorize_dispatch(
@@ -251,6 +268,11 @@ pub(crate) fn authorize_dispatch(
         return Ok(());
     };
     validate(db, &preview)?;
+    if preview.reused_batch_count > 0 && !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_run_batches WHERE id=?1 AND run_id=?2 AND ordinal>=?3 AND ordinal<?4)",
+        params![batch_id,run.id,preview.reused_batch_count,preview.batch_count],|r| r.get::<_,bool>(0))? {
+        bail!("ai_approval_stale: 此批次不在确认的发送范围内")
+    }
     if db.execute("INSERT OR IGNORE INTO ai_approval_dispatches(approval_id,batch_id,dispatched_at) VALUES(?1,?2,?3)", params![preview.approval_id, batch_id, now()])? == 0 {
         bail!("ai_dispatch_uncertain: 此批次已发起过调用，不能自动重复发送；请核对运行结果后新建任务并重新授权")
     }

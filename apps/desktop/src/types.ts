@@ -23,7 +23,7 @@ export type Translation = import("./generated/core-contract").CoreTranslation;
 export type Glossary = import("./generated/core-contract").CoreGlossary;
 
 export type UiLocale = "zh-CN" | "en-US";
-export type TranscriptionLanguage = "auto" | "en" | "zh";
+export type TranscriptionLanguage = "auto" | "en" | "zh" | "zh-Hans";
 
 export type Task = Omit<Wire.CoreTask,"status" | "instructionLocale" | LegacyTaskFields> & Partial<Pick<Wire.CoreTask,LegacyTaskFields>> & {status:TaskStatus;instructionLocale:UiLocale;stageCode?:string|null};
 

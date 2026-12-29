@@ -14,7 +14,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -22,6 +22,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+mod filter_input_test;
 #[cfg(test)]
 mod subtitle_delivery_test;
 
@@ -47,6 +49,11 @@ struct CommandSpec<'a> {
     subtitle_language: Option<&'a str>,
     encoder: &'a str,
     canvas_settings: crate::model::CanvasSettings,
+}
+
+struct EncodeCommand {
+    process: Command,
+    filter_input: Option<String>,
 }
 
 #[cfg(test)]
@@ -145,10 +152,9 @@ pub(crate) fn register(
         .current_version_id
         .as_deref()
         .ok_or_else(|| anyhow!("export_project_version_missing: 项目没有可绑定的当前版本"))?;
-    let source_sha256 = hash_file(&source)?;
-    if source_sha256 != project.media.sha256 {
-        bail!("export_source_changed: 项目原始媒体校验值已变化")
-    }
+    // A ready audit has already verified this digest. The worker independently
+    // verifies it before encoding and again before publishing the result.
+    let source_sha256 = &project.media.sha256;
     if let Some(job_id) = job_id.as_deref() {
         validate_job_id(job_id)?;
     }
@@ -572,7 +578,7 @@ fn run(db: &mut Connection, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_command(spec: CommandSpec<'_>) -> Result<Command> {
+fn build_command(spec: CommandSpec<'_>) -> Result<EncodeCommand> {
     let CommandSpec {
         ffmpeg,
         source,
@@ -656,8 +662,21 @@ fn build_command(spec: CommandSpec<'_>) -> Result<Command> {
     } else {
         "[vcanvas]"
     };
+    // Leave room for quoting and the encoder options under the Windows
+    // process command-line limit. Keep short graphs compatible with older FFmpeg.
+    let graph = filters.join(";");
+    let input_size = command.get_args().map(|arg| arg.len() + 3).sum::<usize>();
+    let filter_input =
+        if graph.len() + ffmpeg.len() + input_size + output.as_os_str().len() > 24 * 1024 {
+            command
+                .args(["-/filter_complex", "pipe:0"])
+                .stdin(Stdio::piped());
+            Some(graph)
+        } else {
+            command.arg("-filter_complex").arg(graph);
+            None
+        };
     command
-        .args(["-filter_complex", &filters.join(";")])
         .args(["-map", video_label, "-map", "[acat]"])
         .args(artifacts::export_video_encoder_args(encoder))
         .args(["-c:a", "aac", "-b:a", "160k"]);
@@ -686,7 +705,10 @@ fn build_command(spec: CommandSpec<'_>) -> Result<Command> {
     command
         .args(["-progress", "pipe:1", "-nostats"])
         .arg(output);
-    Ok(command)
+    Ok(EncodeCommand {
+        process: command,
+        filter_input,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -764,7 +786,7 @@ fn run_encode_attempt(
     db: &Connection,
     job_id: &str,
     map: &TimelineMap,
-    mut command: Command,
+    command: EncodeCommand,
 ) -> Result<EncodeAttemptOutcome> {
     let cancel_requested: bool = db.query_row(
         "SELECT cancel_requested_at IS NOT NULL FROM export_jobs WHERE id=?1",
@@ -775,8 +797,19 @@ fn run_encode_attempt(
         return Ok(EncodeAttemptOutcome::Cancelled);
     }
 
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().context("无法启动 FFmpeg 视频导出")?;
+    let mut last_progress = db
+        .query_row(
+            "SELECT progress FROM export_jobs WHERE id=?1",
+            [job_id],
+            |row| row.get::<_, f64>(0),
+        )?
+        .clamp(0.01, 0.99);
+    let EncodeCommand {
+        mut process,
+        filter_input,
+    } = command;
+    process.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = process.spawn().context("无法启动 FFmpeg 视频导出")?;
     let stdout = child
         .stdout
         .take()
@@ -797,13 +830,17 @@ fn run_encode_attempt(
         text
     });
 
-    let mut last_progress = db
-        .query_row(
-            "SELECT progress FROM export_jobs WHERE id=?1",
-            [job_id],
-            |row| row.get::<_, f64>(0),
-        )?
-        .clamp(0.01, 0.99);
+    // Write independently so progress, stderr and cancellation stay live even
+    // for graphs larger than the pipe buffer. Dropping stdin signals EOF.
+    let filter_writer = filter_input.map(|graph| {
+        let stdin = child.stdin.take();
+        thread::spawn(move || {
+            stdin
+                .context("无法打开 FFmpeg 滤镜输入")?
+                .write_all(graph.as_bytes())
+                .context("无法将时间线滤镜写入 FFmpeg")
+        })
+    });
     let status: Result<Option<_>> = 'monitor: loop {
         while let Ok(line) = progress_rx.try_recv() {
             if let Some(value) = line.strip_prefix("out_time_us=")
@@ -854,19 +891,28 @@ fn run_encode_attempt(
     };
     let _ = progress_reader.join();
     let stderr = error_reader.join().unwrap_or_default();
+    let written = filter_writer.map(|writer| writer.join());
     let Some(status) = status? else {
         return Ok(EncodeAttemptOutcome::Cancelled);
     };
-    if status.success() {
-        Ok(EncodeAttemptOutcome::Succeeded)
-    } else {
+    if !status.success() {
+        if written.is_some() && stderr.contains("Unrecognized option '/filter_complex'") {
+            bail!(
+                "当前 FFmpeg 不支持读取长时间线滤镜，请更新媒体组件。{}",
+                stderr.trim()
+            )
+        }
         let detail = if stderr.trim().is_empty() {
             format!("FFmpeg 退出状态 {status}")
         } else {
             stderr.trim().to_owned()
         };
-        Ok(EncodeAttemptOutcome::Failed(detail))
+        return Ok(EncodeAttemptOutcome::Failed(detail));
     }
+    if let Some(result) = written {
+        result.map_err(|_| anyhow!("FFmpeg 滤镜输入线程异常退出"))??;
+    }
+    Ok(EncodeAttemptOutcome::Succeeded)
 }
 
 fn escape_filter_path(path: &Path) -> String {
@@ -1115,7 +1161,7 @@ fn finish_worker_error(db: &Connection, job_id: &str, error: &anyhow::Error) -> 
         "UPDATE export_jobs
          SET status='failed',error_message=?2,worker_pid=NULL,updated_at=?3,completed_at=?3
          WHERE id=?1 AND status='running'",
-        params![job_id, error.to_string(), timestamp],
+        params![job_id, format!("{error:#}"), timestamp],
     )?;
     Ok(false)
 }
@@ -1599,6 +1645,7 @@ mod tests {
             canvas_settings: styled.canvas_settings,
         })
         .unwrap()
+        .process
         .status()
         .unwrap();
         assert!(status.success());
@@ -1655,6 +1702,7 @@ mod tests {
         })
         .unwrap();
         let arguments = command
+            .process
             .get_args()
             .map(|value| value.to_string_lossy())
             .collect::<Vec<_>>()
@@ -1697,6 +1745,7 @@ mod tests {
         })
         .unwrap();
         let arguments = command
+            .process
             .get_args()
             .map(|value| value.to_string_lossy())
             .collect::<Vec<_>>()
@@ -1739,6 +1788,7 @@ mod tests {
         })
         .unwrap();
         let arguments = command
+            .process
             .get_args()
             .map(|value| value.to_string_lossy())
             .collect::<Vec<_>>()
@@ -1861,6 +1911,7 @@ mod tests {
             canvas_settings: Default::default(),
         })
         .unwrap()
+        .process
         .status()
         .unwrap();
         assert!(status.success());
@@ -2059,6 +2110,7 @@ mod tests {
             canvas_settings: Default::default(),
         })
         .unwrap()
+        .process
         .status()
         .unwrap();
         assert!(status.success());

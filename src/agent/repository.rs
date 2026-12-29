@@ -54,6 +54,10 @@ pub fn load(db: &Connection, run_id: &str) -> Result<AgentRun> {
         .optional()?
         .ok_or_else(|| anyhow!("agent_run_not_found: Agent 运行记录不存在：{run_id}"))?;
     run.batches = load_batches(db, run_id)?;
+    // Older versions stored only the last batch on the run. Rebuild even during polling.
+    if !run.batches.is_empty() {
+        run.usage = super::usage::summary(&run.batches);
+    }
     Ok(run)
 }
 

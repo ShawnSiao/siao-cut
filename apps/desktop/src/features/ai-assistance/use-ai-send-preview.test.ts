@@ -5,7 +5,7 @@ import type { AiSendPreview, AiSendSpec } from "../../generated/core-contract";
 import { useAiSendPreview } from "./use-ai-send-preview";
 
 const scope: AiSendSpec = { projectId: "p", expectedVersionId: "v1", kind: "polish", language: null, instructionLocale: "zh-CN", taskId: null, target: { kind: "codex" } };
-const preview = (spec: AiSendSpec): AiSendPreview => ({ spec, approvalId: spec.expectedVersionId, configurationRevision: "1", payloadHash: "hash", payloadJson: "actual text", receiver: "unverified", receiverVerified: false, endpoint: null, model: null, segmentCount: 1, characterCount: 11, startTime: 0, endTime: 1 });
+const preview = (spec: AiSendSpec): AiSendPreview => ({ spec, approvalId: spec.expectedVersionId, batchCount: 1, reusedBatchCount: 0, reuseFromRun: null, configurationRevision: "1", payloadHash: "hash", payloadJson: "actual text", receiver: "unverified", receiverVerified: false, endpoint: null, model: null, segmentCount: 1, characterCount: 11, startTime: 0, endTime: 1 });
 afterEach(() => vi.restoreAllMocks());
 
 it("ignores a late preview from a previous project version", async () => {

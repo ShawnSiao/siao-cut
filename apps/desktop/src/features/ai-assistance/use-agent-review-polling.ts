@@ -35,10 +35,11 @@ export function useAgentReviewPolling({ project, agentRun, setAgentRun, activePr
           setAgentRun(next);
         if (next.status === "completed") {
           await refreshProject(next.projectId);
-          await refreshReview(next.projectId, setProject);
+          const review = await refreshReview(next.projectId, setProject);
           if (activeProjectIdRef.current === next.projectId) {
-            onReview();
-            setNotice(tr("app.creator.agent.completed"));
+            const clean = review.patchSets?.some(set => set.taskId === next.taskId && set.status === "no_changes");
+            if (!clean) onReview();
+            setNotice(tr(clean ? "app.creator.agent.clean" : "app.creator.agent.completed"));
           }
         }
         if (isActiveProject && ["failed", "interrupted"].includes(next.status))

@@ -89,7 +89,9 @@ export function LocalResourceSetupDialog(props: LocalResourceSetupDialogProps) {
   const active = props.job && ["queued", "running"].includes(props.job.status);
   const resumable = props.job && ["cancelled", "failed", "interrupted"].includes(props.job.status);
   const pendingLocation = Boolean(props.selectedRoot) && props.selectedRoot !== props.status?.root;
-  const canStart = Boolean(props.status?.configured && props.status.rootAvailable && !pendingLocation && !props.job && !props.busy);
+  const confirmed = props.status?.configured && !pendingLocation;
+  const availableBytes = confirmed && props.status?.rootAvailable ? props.status.availableBytes : null;
+  const canStart = Boolean(confirmed && props.status?.rootAvailable && !props.job && !props.busy);
   const updating = props.status?.capabilities.some((capability) => capability.id === props.capability && capability.state === "update_available");
   const actionLabel = updating ? updateCopy("download") : props.reason === "on_demand" ? tr("app.resources.prepareAndContinue") : tr("app.resources.prepareRecommended");
   return <Dialog label={tr("app.resources.setupTitle")} className="runtime-dialog resource-setup-dialog" onClose={props.onClose} returnFocusRef={props.returnFocusRef}>
@@ -103,7 +105,7 @@ export function LocalResourceSetupDialog(props: LocalResourceSetupDialogProps) {
       <p><FolderOpen size={15}/><span>{tr("app.resources.storageBoundary")}</span></p>
     </div>
     <section className="resource-location" aria-label={tr("app.resources.location")}>
-      <span><small>{props.status?.configured ? tr("app.resources.confirmedLocation") : tr("app.resources.location")}</small><strong title={props.selectedRoot || props.status?.root || undefined}>{props.selectedRoot || props.status?.root || tr("app.resources.locationMissing")}</strong></span>
+      <span><small>{confirmed ? tr("app.resources.confirmedLocation") : tr("app.resources.location")}</small><strong title={props.selectedRoot || props.status?.root || undefined}>{props.selectedRoot || props.status?.root || tr("app.resources.locationMissing")}</strong></span>
       <button className="button quiet" disabled={props.busy || Boolean(active)} onClick={props.onChooseLocation}><FolderOpen size={14}/>{props.status?.configured ? tr("app.resources.changeLocation") : tr("app.resources.chooseLocation")}</button>
     </section>
     {pendingLocation && <button className="button primary full resource-confirm-location" disabled={props.busy} onClick={props.onConfirmLocation}><CheckCircle2 size={14}/>{tr("app.resources.confirmLocation")}</button>}
@@ -119,7 +121,12 @@ export function LocalResourceSetupDialog(props: LocalResourceSetupDialogProps) {
     <section className="resource-recommendation" aria-label={tr("app.resources.preparationPlan")}>
       <header><span><small>{tr("app.resources.preparationPlan")}</small><strong>{capabilityLabel(props.capability)}</strong></span><Download size={18}/></header>
       <p>{capabilityDescription(props.capability)}</p>
-      <dl><div><dt>{tr("app.resources.downloadSize")}</dt><dd>{props.plan ? (props.plan.unknownSize ? tr("app.resources.sizeEstimate", { size: formatBytes(props.plan.downloadBytes) }) : formatBytes(props.plan.downloadBytes)) : tr("app.resources.calculating")}</dd></div><div><dt>{tr("app.resources.saveTo")}</dt><dd>{props.status?.configured && !pendingLocation ? tr("app.resources.confirmed") : tr("app.resources.confirmRequired")}</dd></div></dl>
+      <dl>
+        <div><dt>{tr("app.resources.downloadSize")}</dt><dd>{props.plan ? (props.plan.unknownSize ? tr("app.resources.sizeEstimate", { size: formatBytes(props.plan.downloadBytes) }) : formatBytes(props.plan.downloadBytes)) : tr("app.resources.calculating")}</dd></div>
+        {availableBytes != null
+          ? <div><dt>{tr("app.resources.availableSpace")}</dt><dd>{formatBytes(availableBytes)}</dd></div>
+          : <div><dt>{tr("app.resources.saveTo")}</dt><dd>{confirmed ? tr("app.resources.confirmed") : tr("app.resources.confirmRequired")}</dd></div>}
+      </dl>
     </section>
     {props.job && <section className={`resource-job ${props.job.status}`} aria-label={tr("app.resources.progress")}>
       <header><strong>{jobStageLabel(props.job)}</strong><span>{Math.round(props.job.progress * 100)}%</span></header>

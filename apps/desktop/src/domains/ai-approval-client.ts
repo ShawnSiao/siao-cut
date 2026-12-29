@@ -7,5 +7,5 @@ export const aiApprovalClient = {
     if (!result.aiSendPreview) throw new Error("Core 未返回发送预检，请检查版本。");
     return result.aiSendPreview;
   },
-  execute: (approvalId: string) => runCoreStructured({ kind: "ai_approval", request: { action: "execute", approvalId } }),
+  execute: (approvalId: string, maxNewBatches?: number) => runCoreStructured({ kind: "ai_approval", request: { action: "execute", approvalId, maxNewBatches } }),
 };

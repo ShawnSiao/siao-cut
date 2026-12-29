@@ -1,3 +1,4 @@
+import { AgentUsage } from "../features/ai-assistance/AgentUsage";
 import { TaskRecords } from "../features/ai-assistance/TaskRecords";
 import { TranscriptionStatus } from "../features/background-tasks/TranscriptionStatus";
 import { Bot,Check,ChevronDown,ChevronRight,ChevronUp,CircleAlert,Clock3,Copy,Cpu,Download,FileText,FileVideo2,FolderOpen,FolderPlus,Headphones,History,Link2,ListChecks,LoaderCircle,MoreHorizontal,MoveHorizontal,Play,Redo2,RefreshCw,RotateCcw,Scissors,Search,Settings2,ShieldCheck,Sparkles,Trash2,Undo2,Users,X } from "lucide-react";
@@ -7,7 +8,7 @@ import { JobFailureDetails } from "../components/job-failure";
 import { Button,Dialog,IconButton,StatusBadge } from "../components/ui";
 import { AudioQualityPanel,PatchReviewCard,RuntimeChecklist,SegmentRow,SpeakerTrackPanel,SpeechInsightsPanel,TranscriptionReviewPanel } from "../components/workbench-panels";
 import { agentReviewClient } from "../domains/agent-review-client";
-import { authorizeArtifact,authorizeMedia,pickMedia } from "../domains/desktop-platform-client";
+import { authorizeMedia,pickMedia } from "../domains/desktop-platform-client";
 import { exportRuntimeClient } from "../domains/export-runtime-client";
 import { projectSessionClient } from "../domains/project-session-client";
 import { isValidAgentIdentity,useAiReviewSession } from "../features/ai-assistance/use-ai-review-session";
@@ -44,6 +45,8 @@ import { useWorkbenchFeedback } from "../hooks/use-workbench-feedback";
 import { changeUiLocale,getUiLocale,tr,type UiLocale } from "../i18n";
 import type { AudioRisk,AutoWorkflow,Project,Segment,SourceImportJob,SpeechEvidence,SpeechPause,SubtitleQualityIssue,TranscriptionLanguage } from "../types";
 import type { ReviewQueueItem } from "./review-queue";
+import { TranscriptionLanguageSelect } from "../components/transcription-language-select";
+import { ListenReview } from "./listen-review";
 import { groupSubtitleQualityIssues } from "./subtitle-quality-groups";
 import type { TimelineReviewMarker } from "./subtitle-timeline-panel";
 import { useFocusReviewState } from "./use-focus-review-state";
@@ -209,6 +212,11 @@ function WorkbenchController() {
         drawerTab, selectedId, selectedSegmentIds, playerExpanded, setDrawerTab, setSelectedId, setSelectedSegmentIds,
         setSelectionAnchorId, setPlayerExpanded, setShowExportPanel, setError,
     });
+    const [usageByTask, setUsageByTask] = useState(() => new Map<string, unknown>());
+    useEffect(() => {
+        if (!agentRun?.usage || ["running", "queued", "submitting"].includes(agentRun.status)) return;
+        setUsageByTask(previous => previous.get(agentRun.taskId) === agentRun.usage ? previous : new Map(previous).set(agentRun.taskId, agentRun.usage));
+    }, [agentRun]);
     const resetProjectScopedState = useCallback((next: Project | null = null) => {
         videoRef.current?.pause();
         setPlayback({ playing: false, currentTime: 0, duration: next?.media.durationSeconds ?? 0 });
@@ -225,6 +233,7 @@ function WorkbenchController() {
         setTranscriptionJob(null);
         setTranscriptionReviews([]);
         setAgentRun(null);
+        setUsageByTask(new Map());
         setTaskActions({});
         setWordRange(null);
         setCutPreview(null);
@@ -239,14 +248,9 @@ function WorkbenchController() {
         { projectRef, activeProjectIdRef, beginProjectLoad, isCurrentProjectLoad, setProject, updateProjectSummary },
         {
             reset: resetProjectScopedState,
-            prepareMedia: async (next) => {
-                const [mediaUrl, waveformUrl] = await Promise.all([
-                    authorizeArtifact(next.id, "preview").then((preview) => preview ?? authorizeMedia(next.id)),
-                    authorizeArtifact(next.id, "waveform"),
-                ]);
-                return { mediaUrl, waveformUrl };
-            },
+            prepareMedia: (next) => resolveImportedProjectMedia(next.id),
             mediaReady: (next, media) => {
+                if (media.warning) setNotice(tr("app.preview.reopenUnavailable"));
                 videoRef.current?.pause();
                 setPlayback({ playing: false, currentTime: 0, duration: next.media.durationSeconds ?? 0 });
                 setMediaUrl(media.mediaUrl); setWaveformUrl(media.waveformUrl);
@@ -260,8 +264,10 @@ function WorkbenchController() {
                     refreshSpeakerTrack(next.id, sequence), refreshTranscription(next.id, sequence),
                     agentReviewClient.listAgentRuns(next.id).catch(() => null),
                 ]);
-                if (activeProjectIdRef.current === next.id && isCurrentProjectLoad(next.id, sequence))
+                if (activeProjectIdRef.current === next.id && isCurrentProjectLoad(next.id, sequence)) {
+                    setUsageByTask(new Map(runs?.agentRuns?.map(run => [run.taskId, run.usage])));
                     setAgentRun(runs?.agentRuns?.[0] ?? null);
+                }
             },
         },
     );
@@ -359,13 +365,15 @@ function WorkbenchController() {
     }, [project, qualityFilter, search]);
     const visibleQualityIssues = project?.subtitleQuality.issues.filter((issue) => qualityFilter === "all" || issue.severity === qualityFilter) ?? [];
     const visibleQualityIssueGroups = groupSubtitleQualityIssues(visibleQualityIssues);
-    const selectedSegments = useMemo(() => project?.transcript.segments.filter((segment) => selectedSegmentIds.includes(segment.id)) ?? [], [project, selectedSegmentIds]);
-    const allVisibleSegmentsSelected = filteredSegments.length > 0 && filteredSegments.every((segment) => selectedSegmentIds.includes(segment.id));
+    const selectedIdSet = useMemo(() => new Set(selectedSegmentIds), [selectedSegmentIds]);
+    const selectedSegments = useMemo(() => project?.transcript.segments.filter((segment) => selectedIdSet.has(segment.id)) ?? [], [project?.transcript.segments, selectedIdSet]);
+    const allVisibleSegmentsSelected = useMemo(() => filteredSegments.length > 0 && filteredSegments.every((segment) => selectedIdSet.has(segment.id)), [filteredSegments, selectedIdSet]);
     const selectedScopeLabel = selectedSegments.length
         ? tr("app.s0071", { "0": selectedSegments.length, "1": formatTime(selectedSegments[0].start), "2": formatTime(selectedSegments.at(-1)!.end) }) : tr("app.s0072");
     const { structureEditMode,setStructureEditMode,structureStart,setStructureStart,structureEnd,setStructureEnd,structureTextOffset,setStructureTextOffset,structureDelta,setStructureDelta,structureBusy,setStructureBusy,structureError,setStructureError,firstSelectedIndex,secondSelectedIndex,mergeCandidatesAdjacent,splitTextOffset,splitCharacters,splitLeftText,splitRightText,splitInputsValid,timingStart,timingEnd,timingInputsValid,timingChanged,structureSubmitDisabled,openStructureEdit,splitSegmentFromEditor,mergePreviousFromEditor,applyStructureEdit,nudgeTimelineSegment } = useStructureEditing({project,selectedSegments,editing:editing.session,setSelectedId,setSelectedSegmentIds,setSelectionAnchorId,setNotice,withBusy:(label,action)=>withBusy(label,action),onSaveField:(segment,text)=>editSegment(segment,text),onApplied:async(result)=>{const nextProject=result.project;            setProject(nextProject);
             updateProjectSummary(nextProject);
-            const nextSelection = result.affectedSegmentIds.filter((id) => nextProject.transcript.segments.some((segment) => segment.id === id));
+            const remainingIds = new Set(nextProject.transcript.segments.map(segment => segment.id));
+            const nextSelection = result.affectedSegmentIds.filter(id => remainingIds.has(id));
             setSelectedSegmentIds(nextSelection);
             setSelectedId(nextSelection[0] ?? nextProject.transcript.segments[0]?.id ?? null);
             setSelectionAnchorId(nextSelection[0] ?? null);
@@ -563,7 +571,7 @@ function WorkbenchController() {
         });
         return () => window.cancelAnimationFrame(frame);
     }, [drawerTab, reviewFocusDetailId]);
-    const selectSegment = (segment: Segment) => {
+    const selectSegment = useCallback((segment: Segment) => {
         transcriptNavigation.locate(segment.id);
         setSelectedId(segment.id);
         setSelectedSegmentIds([segment.id]);
@@ -571,7 +579,7 @@ function WorkbenchController() {
         setWordRange((current) => current?.segmentId === segment.id ? current : null);
         if (videoRef.current)
             videoRef.current.currentTime = segment.start;
-    };
+    }, [transcriptNavigation.locate, videoRef]);
     const selectSegmentInWorkbench = (segment: Segment, mode: SegmentSelectionMode) => {
         if (!project || mode === "replace") {
             selectSegment(segment);
@@ -589,7 +597,7 @@ function WorkbenchController() {
             setSelectedId(segment.id);
         }
         else {
-            const alreadySelected = selectedSegmentIds.includes(segment.id);
+            const alreadySelected = selectedIdSet.has(segment.id);
             if (alreadySelected && selectedSegmentIds.length > 1) {
                 const next = selectedSegmentIds.filter((id) => id !== segment.id);
                 setSelectedSegmentIds(next);
@@ -988,7 +996,7 @@ function WorkbenchController() {
         <header className="topbar">
           <div className="topbar-heading"><p className="eyebrow">{tr("app.s0247")}</p><h1 title={project?.title}>{project?.title ?? tr("app.s0248")}</h1><EditingStatus session={editing.session} projectId={project?.id} closeError={editing.closeError} onCancelClose={editing.clearCloseError} onCloseWithDrafts={editing.closeWithDrafts}/></div>
 	          <div className="command-bar creator-command-bar" aria-label={tr("app.s0249")}>
-	            {project && <TaskRecords key={project.id} projectId={project.id} tasks={project.tasks} onRetry={(id) => { if (id === agentRun?.taskId) void resumeCodexAgent(); else void updateTask(id, "retry"); }} pending={taskActions} english={uiLocale === "en-US"}/>}<StatusBadge tone={humanStateTone}>{humanState}</StatusBadge><Suspense fallback={null}><WorkbenchTaskMenu error={transcriptionTasks.error} onRefresh={transcriptionTasks.refresh} inputs={workbenchActivityInputs} actionsFor={activityActionsFor}/></Suspense>
+	            {project && <TaskRecords key={project.id} projectId={project.id} usageByTask={usageByTask} currentRun={agentRun} tasks={project.tasks} onRetry={(id) => { if (id === agentRun?.taskId) void resumeCodexAgent(); else void updateTask(id, "retry"); }} pending={taskActions} english={uiLocale === "en-US"}/>}<StatusBadge tone={humanStateTone}>{humanState}</StatusBadge><Suspense fallback={null}><WorkbenchTaskMenu error={transcriptionTasks.error} onRefresh={transcriptionTasks.refresh} inputs={workbenchActivityInputs} actionsFor={activityActionsFor}/></Suspense>
 	            <div className="command-history" aria-label={tr("app.s0250")}>
 	              <IconButton label={tr("app.s0251")} shortcut="Ctrl+Z" disabled={!project?.history.canUndo || Boolean(busy)} onClick={() => navigateHistory("undo")}><Undo2 size={15}/></IconButton>
 	              <IconButton label={tr("app.s0252")} shortcut="Ctrl+Shift+Z" disabled={!project?.history.canRedo || Boolean(busy)} onClick={() => navigateHistory("redo")}><Redo2 size={15}/></IconButton>
@@ -1045,7 +1053,7 @@ function WorkbenchController() {
 	                          <button className="button quiet" disabled={agentRunActive || Boolean(busy)} onClick={saveGlossary}>{tr("app.creator.glossary.save")}</button>
 	                        </div>
 	                      </>}
-	                      {agentRun && <div className={`creator-agent-run ${agentRun.status}`} role="status"><span><strong>{tr(`app.creator.agent.status.${agentRun.status}` as Parameters<typeof tr>[0])}</strong><small>{tr("app.creator.agent.batch", { current: agentRun.currentBatch, total: agentRun.batchCount })}</small></span><progress max={1} value={agentRun.progress}/>{["queued", "running", "submitting"].includes(agentRun.status) ? <button onClick={() => void cancelCodexAgent()}>{tr("app.creator.agent.cancel")}</button> : ["failed", "interrupted", "cancelled"].includes(agentRun.status) ? <button onClick={() => void resumeCodexAgent()}><RefreshCw size={12}/>{tr("app.creator.agent.resume")}</button> : null}{agentRun.errorMessage && <JobFailureDetails context="agent" status={agentRun.status} errorCode={agentRun.errorCode} errorMessage={agentRun.errorMessage}/>}</div>}
+	                      {agentRun && <div className={`creator-agent-run ${agentRun.status}`} role="status"><span><strong>{tr(`app.creator.agent.status.${agentRun.status}` as Parameters<typeof tr>[0])}</strong><small>{tr("app.creator.agent.batch", { current: agentRun.currentBatch, total: agentRun.batchCount })}</small><AgentUsage usage={agentRun.usage} english={uiLocale === "en-US"} /></span><progress max={1} value={agentRun.progress}/>{["queued", "running", "submitting"].includes(agentRun.status) ? <button onClick={() => void cancelCodexAgent()}>{tr("app.creator.agent.cancel")}</button> : ["failed", "interrupted", "cancelled"].includes(agentRun.status) ? <button onClick={() => void resumeCodexAgent()}><RefreshCw size={12}/>{tr("app.creator.agent.resume")}</button> : null}{agentRun.errorMessage && <JobFailureDetails context="agent" status={agentRun.status} errorCode={agentRun.errorCode} errorMessage={agentRun.errorMessage}/>}</div>}
                       <div className="creator-agent-actions"><Button ref={agentButtonRef} variant="agent" disabled={!capabilities.canCreateAgentTask || agentRunActive || Boolean(busy) || (agentWorkflowKind === "speaker_names" && speakerTrack?.status !== "ready")} title={agentCapabilityTitle} onClick={() => { agentHandoffReturnFocusRef.current = agentButtonRef.current; void editing.session.flush(project!.id).then(() => { setAiApprovalTaskId(null); setShowAiExecutionConfirm(true); }).catch((cause) => setError(String(cause))); }}><Bot size={14}/>{tr("app.creator.agent.start")}</Button><button className="button quiet" disabled={agentRunActive || Boolean(busy)} onClick={(event) => openAgentHandoff(event.currentTarget)}>{tr("app.creator.agent.manual")}</button></div>
 	                      <p className="runtime-disclosure"><ShieldCheck size={13}/>{tr("app.creator.agent.boundary")}</p>
 	                    </section>
@@ -1072,7 +1080,15 @@ function WorkbenchController() {
                       {actionableReviewCount === 0 && processingTasks.length === 0 && !agentRunActive && <div className="all-clear"><Check size={20}/><span>{tr("app.s0329")}</span></div>}
                     </div>
                   </>}
-                  {drawerTab === "quality" && readModels.ready && <section className={`subtitle-quality-summary creator-quality ${project.subtitleQuality.status}`} aria-label={tr("app.s0357")}><div className="subtitle-quality-state">{project.subtitleQuality.status === "good" ? <Check size={15}/> : <CircleAlert size={15}/>}<span><strong>{project.subtitleQuality.errorCount > 0 ? subtitleQualityStatusLabel(project.subtitleQuality) : project.subtitleQuality.warningCount > 0 ? tr("app.creator.quality.advisorySummary", { count: project.subtitleQuality.warningCount }) : subtitleQualityStatusLabel(project.subtitleQuality)}</strong><small>{project.subtitleQuality.errorCount}{tr("app.s0358") + " "}{project.subtitleQuality.warningCount}{tr("app.s0359")}</small></span></div><div className="subtitle-quality-filters" aria-label={tr("app.s0360")}><button className={qualityFilter === "all" ? "active" : ""} onClick={() => setQualityFilter("all")}>{tr("app.s0361")}</button><button className={qualityFilter === "error" ? "active" : ""} disabled={!project.subtitleQuality.errorCount} onClick={() => setQualityFilter("error")}>{tr("app.s0362") + " "}{project.subtitleQuality.errorCount}</button><button className={qualityFilter === "warning" ? "active" : ""} disabled={!project.subtitleQuality.warningCount} onClick={() => setQualityFilter("warning")}>{tr("app.s0363") + " "}{project.subtitleQuality.warningCount}</button></div>{visibleQualityIssueGroups.length > 0 ? <><p className="quality-review-policy">{tr("app.creator.quality.reviewPolicy")}</p><div className="subtitle-quality-issues">{visibleQualityIssueGroups.map((group) => <button className={group.severity} key={group.id} data-review-detail-id={`quality:${group.first.id}`} onClick={() => locateSubtitleIssue(group.first)}><CircleAlert size={12}/><span><strong>{subtitleIssueLabel(group.kind)}{group.count > 1 ? ` · ${tr("app.creator.quality.groupCount", { count: group.count })}` : ""}</strong><small>{formatTime(group.start)} — {formatTime(group.end)}</small></span></button>)}</div></> : <div className="all-clear"><Check size={20}/><span>{tr("app.creator.quality.ready")}</span></div>}<button className="button primary full" onClick={() => openCreatorDrawer("export")}>{tr("app.creator.quality.continue")}</button></section>}
+                  {drawerTab === "quality" && readModels.ready && <section className={`subtitle-quality-summary creator-quality ${project.subtitleQuality.status}`} aria-label={tr("app.s0357")}><div className="subtitle-quality-state">{project.subtitleQuality.status === "good" ? <Check size={15}/> : <CircleAlert size={15}/>}<span><strong>{project.subtitleQuality.errorCount > 0 ? subtitleQualityStatusLabel(project.subtitleQuality) : project.subtitleQuality.warningCount > 0 ? tr("app.creator.quality.advisorySummary", { count: project.subtitleQuality.warningCount }) : subtitleQualityStatusLabel(project.subtitleQuality)}</strong><small>{project.subtitleQuality.errorCount}{tr("app.s0358") + " "}{project.subtitleQuality.warningCount}{tr("app.s0359")}</small></span></div>
+                    <ListenReview key={project.id} project={project} mediaUrl={mediaUrl} videoRef={videoRef} onLocate={segment => {
+                      setCutPreview(null);
+                      setQualityFilter("all");
+                      setSearch("");
+                      selectSegment(segment);
+                      if (search || qualityFilter !== "all") requestAnimationFrame(() => transcriptNavigation.locate(segment.id));
+                    }}/>
+                    <div className="subtitle-quality-filters" aria-label={tr("app.s0360")}><button className={qualityFilter === "all" ? "active" : ""} onClick={() => setQualityFilter("all")}>{tr("app.s0361")}</button><button className={qualityFilter === "error" ? "active" : ""} disabled={!project.subtitleQuality.errorCount} onClick={() => setQualityFilter("error")}>{tr("app.s0362") + " "}{project.subtitleQuality.errorCount}</button><button className={qualityFilter === "warning" ? "active" : ""} disabled={!project.subtitleQuality.warningCount} onClick={() => setQualityFilter("warning")}>{tr("app.s0363") + " "}{project.subtitleQuality.warningCount}</button></div>{visibleQualityIssueGroups.length > 0 ? <><p className="quality-review-policy">{tr("app.creator.quality.reviewPolicy")}</p><div className="subtitle-quality-issues">{visibleQualityIssueGroups.map((group) => <button className={group.severity} key={group.id} data-review-detail-id={`quality:${group.first.id}`} onClick={() => locateSubtitleIssue(group.first)}><CircleAlert size={12}/><span><strong>{subtitleIssueLabel(group.kind)}{group.count > 1 ? ` · ${tr("app.creator.quality.groupCount", { count: group.count })}` : ""}</strong><small>{formatTime(group.start)} — {formatTime(group.end)}</small></span></button>)}</div></> : <div className="all-clear"><Check size={20}/><span>{tr("app.creator.quality.ready")}</span></div>}<button className="button primary full" onClick={() => openCreatorDrawer("export")}>{tr("app.creator.quality.continue")}</button></section>}
                   {drawerTab === "analysis" && readModels.ready && <div className="inspector-view creator-analysis">
                     <SpeechInsightsPanel insights={project.speechInsights} onLocateEvidence={locateSpeechEvidence} onLocatePause={locateSpeechPause}/>
                     <AudioQualityPanel job={audioAnalysisJob} onStart={startAudioAnalysis} onCancel={cancelAudioAnalysis} onResume={resumeAudioAnalysis} onLocate={locateAudioRisk} disabled={!capabilities.canAnalyzeAudio || Boolean(busy)}/>
@@ -1121,7 +1137,7 @@ function WorkbenchController() {
                 </section>
                 <VirtualTranscript listRef={transcriptNavigation.listRef} label={tr("app.s0365")} segments={filteredSegments}
                   empty={<p className="empty-list">{project.transcript.segments.length ? tr("app.s0366") : tr("app.s0367")}</p>}
-                  renderRow={(segment) => { const association = associationBySegment.get(segment.id); return <SegmentRow playbackActive={segment.id === transcriptNavigation.playbackSegmentId} editingSession={editing.session} projectId={project.id} key={segment.id} segment={segment} speaker={association ? speakerById.get(association.speakerId) : undefined} speakerManual={association?.source === "manual"} selected={selectedSegmentIds.includes(segment.id)} active={segment.id === selectedId} translation={translation?.[1]} translationLanguage={translation?.[0]} onSelect={(mode) => selectSegmentInWorkbench(segment, mode)} onSave={(text) => editSegment(segment, text)} onSaveTranslation={(text) => editTranslationSegment(segment, text)} onSplitAt={(text, offset) => void splitSegmentFromEditor(segment, text, offset)} onMergePrevious={(text) => void mergePreviousFromEditor(segment, text)}/>; }} />
+                  renderRow={(segment) => { const association = associationBySegment.get(segment.id); return <SegmentRow playbackActive={segment.id === transcriptNavigation.playbackSegmentId} editingSession={editing.session} projectId={project.id} key={segment.id} segment={segment} speaker={association ? speakerById.get(association.speakerId) : undefined} speakerManual={association?.source === "manual"} selected={selectedIdSet.has(segment.id)} active={segment.id === selectedId} translation={translation?.[1]} translationLanguage={translation?.[0]} onSelect={(mode) => selectSegmentInWorkbench(segment, mode)} onSave={(text) => editSegment(segment, text)} onSaveTranslation={(text) => editTranslationSegment(segment, text)} onSplitAt={(text, offset) => void splitSegmentFromEditor(segment, text, offset)} onMergePrevious={(text) => void mergePreviousFromEditor(segment, text)}/>; }} />
               </article>
 
 	            </section>
@@ -1245,7 +1261,7 @@ function WorkbenchController() {
           </>}
           <div className="auto-file-row"><span><small>{tr("app.s0494")}</small><strong title={modelPath ?? undefined}>{modelPath ?? tr("app.s0468")}</strong></span><button className="button quiet" onClick={() => { setShowAutoWorkflow(false); setShowRuntime(true); }}>{tr("app.s0495")}</button></div>
           <div className="auto-options">
-            <label><span>{tr("app.transcription.language")}</span><select aria-label={`${tr("app.transcription.language")} · ${tr("app.s0236")}`} value={transcriptionLanguage} disabled={Boolean(autoBusy)} onChange={(event) => selectTranscriptionLanguage(event.target.value as TranscriptionLanguage)}><option value="auto">{tr("app.transcription.auto")}</option><option value="en">{tr("app.transcription.english")}</option><option value="zh">{tr("app.transcription.chinese")}</option></select></label>
+            <TranscriptionLanguageSelect label={`${tr("app.transcription.language")} · ${tr("app.s0236")}`} value={transcriptionLanguage} disabled={Boolean(autoBusy)} onChange={selectTranscriptionLanguage}/>
             {autoProfile !== "draft" && <><label className="auto-check"><input type="checkbox" checked={autoTranslate} onChange={(event) => { setAutoTranslate(event.target.checked); if (!event.target.checked)
             setAutoSubtitleMode("source"); setAutoAiSelection(null); }}/><span>{tr("app.s0496")}</span></label>
             <label><span>{tr("app.s0497")}</span><input aria-label={tr("app.s0498")} value={autoTranslationLanguage} disabled={!autoTranslate} onChange={(event) => setAutoTranslationLanguage(event.target.value)}/></label>

@@ -56,6 +56,7 @@ pub fn checked(response: Response, not_found: AiError) -> Result<Response, Provi
         error,
         provider_request_id: request_id,
         retry_after,
+        usage: None,
     })
 }
 
@@ -81,6 +82,7 @@ pub fn json_value(response: Response) -> Result<(Value, Option<String>), Provide
         error: AiError::InvalidResponse,
         provider_request_id: request_id.clone(),
         retry_after: None,
+        usage: None,
     })?;
     Ok((payload, request_id))
 }

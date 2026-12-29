@@ -630,7 +630,7 @@ test("separates runtime status cards from the transcription model control", asyn
   const cards = checklist.locator(".runtime-components .runtime-row");
   const model = checklist.locator(".runtime-model-row");
   await expect(cards).toHaveCount(4);
-  await expect(model).toContainText("转录模型");
+  await expect(model).toContainText("转写模型");
   await expect(model).toContainText("ggml-large-v3-turbo-q5_0-multilingual.bin");
   await expect(model.getByRole("button", { name: "更换模型" })).toBeVisible();
   const topOffsets = await cards.evaluateAll((items) => items.map((item) => Math.round(item.getBoundingClientRect().top)));

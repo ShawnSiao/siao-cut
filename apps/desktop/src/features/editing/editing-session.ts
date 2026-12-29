@@ -133,7 +133,7 @@ export class EditingSession {
       } catch (error) {
         const code = (error as { code?: string }).code ?? "";
         const conflict = code.includes("conflict") || String(error).includes("conflict");
-        this.set(key, { status: conflict ? "conflict" : "failed", error: error instanceof Error ? error.message : String(error), errorCode: code, ...(conflict ? { request: undefined } : {}) });
+        this.set(key, { status: conflict ? "conflict" : "failed", error: error instanceof Error ? error.message : String(error), errorCode: code, ...(conflict || code === "editing_text_empty" ? { request: undefined } : {}) });
         if (conflict && this.transport.load) {
           await this.transport.load(projectId).then((project) => this.observe(project)).catch(() => {});
         }

@@ -1,5 +1,5 @@
 import { useEffect,useRef,useState,type RefObject } from "react";
-import { getProjectCapabilities } from "../../app-view-model";
+import { getProjectCapabilities, multispeakerLanguage } from "../../app-view-model";
 import { localFileAvailable } from "../../domains/desktop-platform-client";
 import { transcriptEditingClient } from "../../domains/transcript-editing-client";
 import { tr } from "../../i18n";
@@ -49,7 +49,7 @@ export function useTranscriptionStartSession({project, projectRef, mediaUrl, run
             const envelope = await transcriptionCommands.startMultispeaker({
                 expectedVersionId,
                 projectId: project.id,
-                language: transcriptionLanguage,
+                language: multispeakerLanguage(transcriptionLanguage),
                 prompt: transcriptionPrompt.trim() || undefined,
                 hotwords: transcriptionHotwords.split(/[,，\n]/).map((value) => value.trim()).filter(Boolean),
             });

@@ -3,6 +3,9 @@ use crate::{project, translation, util::now};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+#[path = "editing_receipts.rs"]
+mod receipts;
+
 pub use crate::editing_contract::{
     Draft, EditReceipt, EditingRequest, ProjectMutation, ProjectOperation, SaveEdit,
 };
@@ -26,7 +29,7 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
         if old != raw {
             bail!("editing_mutation_reused: 保存标识已经用于其他内容")
         }
-        return Ok(serde_json::from_str(&response)?);
+        return receipts::decode(&tx, &response);
     }
     let id = &request.project_id;
     if project::current_version_id(&tx, id)? != request.expected_version_id {
@@ -148,6 +151,43 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
             start,
             end,
         } => json!({"structureEdit": subtitles::adjust_timing(&mut tx,id,segment_id,*start,*end)?}),
+        ProjectOperation::OffsetSelection {
+            mask,
+            segment_count,
+            delta,
+        } => {
+            let ordered = project::select_segments(&tx, id)?;
+            if ordered.len() != *segment_count as usize || request.expected_version_id.is_none() {
+                bail!("editing_version_conflict: 字幕列表已变化，请重新选择")
+            }
+            let tail = ordered.len() % 32;
+            if mask.len() != ordered.len().div_ceil(32)
+                || mask.iter().all(|word| *word == 0)
+                || (tail != 0 && mask.last().is_some_and(|word| word >> tail != 0))
+            {
+                bail!("invalid_request: 字幕选区无效")
+            }
+            let ids = ordered
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| mask[i / 32] & (1 << (i % 32)) != 0)
+                .map(|(_, segment)| segment.id)
+                .collect::<Vec<_>>();
+            json!({"structureEdit": subtitles::offset(&mut tx,id,&ids,*delta)?})
+        }
+        ProjectOperation::OffsetAll {
+            segment_count,
+            delta,
+        } => {
+            let ids = tx
+                .prepare("SELECT id FROM segments WHERE project_id=?1")?
+                .query_map([id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if ids.len() != *segment_count as usize {
+                bail!("editing_version_conflict: 所选字幕数量已变化，请重新选择")
+            }
+            json!({"structureEdit": subtitles::offset(&mut tx,id,&ids,*delta)?})
+        }
         ProjectOperation::Offset { segment_ids, delta } => {
             json!({"structureEdit": subtitles::offset(&mut tx,id,segment_ids,*delta)?})
         }
@@ -157,6 +197,11 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
         } => {
             let (project, count) = project::replace_all(&mut tx, id, search, replacement)?;
             json!({"project":project,"changedSegments":count})
+        }
+        // Desktop refreshes the workspace after navigation. Only persist the acknowledgment.
+        ProjectOperation::MoveHistory { undo } => {
+            project::move_history(&mut tx, id, *undo)?;
+            json!({})
         }
         ProjectOperation::Undo => json!({"project":project::undo(&mut tx,id)?}),
         ProjectOperation::Redo => json!({"project":project::redo(&mut tx,id)?}),
@@ -193,7 +238,7 @@ pub fn mutate(db: &mut Connection, request: &ProjectMutation) -> Result<serde_js
     result["projectId"] = json!(id);
     result["mutationId"] = json!(request.mutation_id);
     result["versionId"] = json!(project::current_version_id(&tx, id)?);
-    tx.execute("INSERT INTO editing_receipts(project_id,mutation_id,request_json,response_json) VALUES(?1,?2,?3,?4)", params![id,request.mutation_id,raw,serde_json::to_string(&result)?])?;
+    tx.execute("INSERT INTO editing_receipts(project_id,mutation_id,request_json,response_json) VALUES(?1,?2,?3,?4)", params![id,request.mutation_id,raw,receipts::encode(&tx, &result)?])?;
     tx.commit()?;
     Ok(result)
 }
@@ -291,9 +336,10 @@ pub fn save(db: &mut Connection, edit: &SaveEdit) -> Result<EditReceipt> {
     if current != d.base_text {
         bail!("editing_content_conflict: 字幕已变化，本地草稿已保留")
     }
-    if d.field == "source" {
-        project::edit_segment_in_transaction(&tx, &d.project_id, &d.segment_id, &d.text)?;
+    let changed = if d.field == "source" {
+        project::edit_segment_in_transaction(&tx, &d.project_id, &d.segment_id, &d.text)?
     } else {
+        // Reconfirming an unchanged translation can still update its source binding.
         translation::edit_segment_in_transaction(
             &tx,
             &d.project_id,
@@ -301,28 +347,46 @@ pub fn save(db: &mut Connection, edit: &SaveEdit) -> Result<EditReceipt> {
             &d.field[12..],
             &d.text,
         )?;
-    }
-    let group = format!(
-        "{}:{}:{}:{}",
-        d.session_id, d.segment_id, d.field, edit.group_id
-    );
-    let version = project::snapshot_with_group(&tx, &d.project_id, "编辑字幕", Some(&group))?;
+        true
+    };
+    let version = if changed {
+        let group = format!(
+            "{}:{}:{}:{}",
+            d.session_id, d.segment_id, d.field, edit.group_id
+        );
+        Some(project::snapshot_with_group(
+            &tx,
+            &d.project_id,
+            "编辑字幕",
+            Some(&group),
+        )?)
+    } else {
+        None
+    };
+    let history = project::history_status(&tx, &d.project_id)?;
     let receipt = EditReceipt {
         mutation_id: edit.mutation_id.clone(),
         project_id: d.project_id.clone(),
-        version_id: version.id.clone(),
-        history: Some(project::history_status(&tx, &d.project_id)?),
-        version: Some(version),
+        version_id: history
+            .current_version_id
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("editing_version_conflict: 项目缺少当前版本"))?,
+        history: Some(history),
+        version,
         segment_id: d.segment_id.clone(),
         field: d.field.clone(),
         text: d.text.clone(),
-        changed_domains: vec![
-            "transcript".into(),
-            "translations".into(),
-            "history".into(),
-            "quality".into(),
-            "edits".into(),
-        ],
+        changed_domains: if changed {
+            vec![
+                "transcript".into(),
+                "translations".into(),
+                "history".into(),
+                "quality".into(),
+                "edits".into(),
+            ]
+        } else {
+            vec![]
+        },
     };
     discard(&tx, d)?;
     tx.execute("INSERT INTO editing_receipts(project_id,mutation_id,request_json,response_json) VALUES(?1,?2,?3,?4)", params![d.project_id,edit.mutation_id,raw,serde_json::to_string(&receipt)?])?;

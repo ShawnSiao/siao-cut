@@ -226,7 +226,9 @@ pub(super) fn execute_impl(
             language,
             ..
         } => {
-            if !["auto", "zh", "en"].contains(&language.as_str()) || model_path.trim().is_empty() {
+            if !["auto", "zh", "zh-Hans", "en"].contains(&language.as_str())
+                || model_path.trim().is_empty()
+            {
                 bail!("invalid_request: 本地转写参数无效")
             }
             if let Some(job) = latest_active(&tx, project_id)? {

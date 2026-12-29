@@ -82,7 +82,15 @@ export const DEFAULT_EXPORT_PREFERENCES: ExportPreferencesV1 = {
     transcriptFormat: "srt",
 };
 export const TRANSCRIPTION_LANGUAGE_STORAGE_KEY = "siaocut.transcriptionLanguage.v1";
-export const parseTranscriptionLanguage = (raw: string | null): TranscriptionLanguage => ["auto", "en", "zh"].includes(raw ?? "") ? raw as TranscriptionLanguage : "auto";
+export const TRANSCRIPTION_LANGUAGE_LABELS = {
+    auto: "app.transcription.auto",
+    en: "app.transcription.english",
+    zh: "app.transcription.chinese",
+    "zh-Hans": "app.transcription.simplifiedChinese",
+} as const satisfies Record<TranscriptionLanguage, string>;
+export const parseTranscriptionLanguage = (raw: string | null): TranscriptionLanguage =>
+    raw && Object.hasOwn(TRANSCRIPTION_LANGUAGE_LABELS, raw) ? raw as TranscriptionLanguage : "auto";
+export const multispeakerLanguage = (language: TranscriptionLanguage) => language === "zh-Hans" ? "zh" : language;
 export const parseExportPreferences = (raw: string | null): ExportPreferencesV1 => {
     if (!raw)
         return DEFAULT_EXPORT_PREFERENCES;
@@ -113,6 +121,8 @@ export const formatTime = (seconds: number) => {
 export const formatBytes = (bytes: number | null) => {
     if (bytes == null)
         return tr("app.s0009");
+    if (bytes === 0)
+        return "0 MB";
     if (bytes >= 1024 ** 3)
         return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
     return `${Math.max(0.1, bytes / 1024 ** 2).toFixed(1)} MB`;

@@ -42,6 +42,8 @@ mod project_commands;
 mod project_query;
 mod resource_jobs;
 mod runtime;
+#[cfg(test)]
+mod skill_examples_test;
 mod source_import;
 mod speaker;
 mod speech;
@@ -1525,12 +1527,17 @@ fn run(cli: Cli) -> Result<Value> {
                 let response: Value = serde_json::from_str(&fs::read_to_string(response)?)?;
                 let (project_id, task, patch_set) =
                     tasks::submit(&mut database, &task_id, &worker, &lease_id, response)?;
+                let message = if patch_set.status == "no_changes" {
+                    "校对完成，无需修改。"
+                } else {
+                    "Agent 结果已提交，尚未修改项目。"
+                };
                 Ok(envelope(json!({
                     "projectId":project_id,
                     "taskId":task.id,
                     "task":task,
                     "patchSet":patch_set,
-                    "message":"Agent 结果已提交，尚未修改项目。"
+                    "message":message
                 })))
             }
             TaskCommand::Heartbeat {

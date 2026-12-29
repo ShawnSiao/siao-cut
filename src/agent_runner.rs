@@ -1,5 +1,5 @@
 use crate::{
-    agent::{api_executor, batching, execution::ExecutionTarget},
+    agent::{api_executor, batching, execution::ExecutionTarget, usage},
     contracts, db,
     model::AgentRun,
     project, tasks,
@@ -69,6 +69,7 @@ struct InvocationSpec {
 #[derive(Debug, Default)]
 struct EventSummary {
     thread_id: Option<String>,
+    usage: Option<Value>,
     saw_turn_completed: bool,
     saw_error: bool,
 }
@@ -482,7 +483,7 @@ fn execute_run_with_executor(
         if task.base_version_id.as_deref() != Some(run.base_version_id.as_str()) {
             bail!("agent_project_version_conflict: Agent 任务基线已变化")
         }
-        let payload = crate::ai_approval::payload_for_run(db, &run, &payload)?;
+        let mut payload = crate::ai_approval::payload_for_run(db, &run, payload)?;
         tasks::heartbeat(
             db,
             &run.task_id,
@@ -496,12 +497,14 @@ fn execute_run_with_executor(
             )),
         )?;
         let batch_rows = load_stored_batch_rows(db, run_id)?;
+        let mut segments = batching::take_segments(&mut payload)?;
         let mut results = Vec::with_capacity(batch_rows.len());
         for (index, batch) in batch_rows.iter().enumerate() {
             if cancel_requested(db, run_id, &run.task_id)? {
                 bail!("agent_run_cancelled: AI 辅助任务已取消")
             }
-            let batch_payload = payload_for_batch(&payload, &batch.segment_ids)?;
+            let batch_payload =
+                batching::payload_for_batch(&payload, &mut segments, &batch.segment_ids)?;
             if batch.status == "completed" {
                 let mut result = batch
                     .result
@@ -550,16 +553,17 @@ fn execute_run_with_executor(
                     &schema,
                     run.timeout_seconds,
                 )?,
-                RunExecutor::Api(target) => {
-                    let result = api_executor::execute(target, &batch_payload, &schema)?;
-                    BatchResult {
-                        value: result.value,
-                        thread_id: None,
-                        provider_request_id: result.provider_request_id,
-                        usage: result.usage,
-                        retry_count: result.retry_count,
-                    }
-                }
+                RunExecutor::Api(target) => BatchResult {
+                    value: api_executor::execute(
+                        target,
+                        &batch_payload,
+                        &schema,
+                        |request, data, retries| {
+                            usage::record(db, &batch.id, request, data, retries)
+                        },
+                    )?,
+                    thread_id: None,
+                },
             };
             normalize_batch_result(&batch_payload, &mut batch_result.value);
             validate_batch_result(&batch_payload, &batch.segment_ids, &batch_result.value)?;
@@ -567,44 +571,21 @@ fn execute_run_with_executor(
             db.execute(
                 "UPDATE agent_run_batches
              SET status='completed',result_json=?2,codex_thread_id=?3,
-                 provider_request_id=?4,usage_json=?5,retry_count=?6,
-                 error_code=NULL,error_message=NULL,completed_at=?7,updated_at=?7
+                 error_code=NULL,error_message=NULL,completed_at=?4,updated_at=?4
              WHERE id=?1",
                 params![
                     &batch.id,
                     serde_json::to_string(&batch_result.value)?,
                     &batch_result.thread_id,
-                    &batch_result.provider_request_id,
-                    batch_result
-                        .usage
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?,
-                    batch_result.retry_count as i64,
                     &completed_at
                 ],
             )?;
             let progress = 0.05 + 0.85 * ((index + 1) as f64 / batch_rows.len() as f64);
             db.execute(
                 "UPDATE agent_runs
-             SET progress=?2,current_batch=?3,codex_thread_id=COALESCE(?4,codex_thread_id),
-                 provider_request_id=COALESCE(?5,provider_request_id),usage_json=?6,
-                 retry_count=retry_count+?7,updated_at=?8
+             SET progress=?2,current_batch=?3,codex_thread_id=COALESCE(?4,codex_thread_id),updated_at=?5
              WHERE id=?1",
-                params![
-                    run_id,
-                    progress,
-                    (index + 1) as i64,
-                    &batch_result.thread_id,
-                    &batch_result.provider_request_id,
-                    batch_result
-                        .usage
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?,
-                    batch_result.retry_count as i64,
-                    &completed_at
-                ],
+                params![run_id, progress, (index + 1) as i64, &batch_result.thread_id, &completed_at],
             )?;
             tasks::heartbeat(
                 db,
@@ -624,8 +605,8 @@ fn execute_run_with_executor(
         let response = aggregate_results(&payload, &results)?;
         mark_run_submitting(db, run_id, run.attempt_count)?;
         let (_, _, patch_set) = tasks::submit(db, &run.task_id, &worker, &lease_id, response)?;
-        if patch_set.status != "pending_review" {
-            bail!("agent_output_invalid: Agent 结果未进入人工审阅")
+        if !matches!(patch_set.status.as_str(), "pending_review" | "no_changes") {
+            bail!("agent_output_invalid: Agent 提交状态无效")
         }
         let completed_at = now();
         db.execute(
@@ -658,9 +639,6 @@ fn ensure_project_version(
 struct BatchResult {
     value: Value,
     thread_id: Option<String>,
-    provider_request_id: Option<String>,
-    usage: Option<Value>,
-    retry_count: u32,
 }
 
 fn execution_message<'a>(executor: &RunExecutor<'_>, api: &'a str, codex: &'a str) -> &'a str {
@@ -775,6 +753,7 @@ fn invoke_codex(
     let events = event_reader
         .join()
         .map_err(|_| anyhow!("agent_output_invalid: 无法读取 Codex 事件"))?;
+    usage::record(db, batch_id, None, events.usage.as_ref(), 0)?;
     if !status.success() {
         bail!(
             "agent_output_invalid: Codex 进程未成功完成（exit={:?}）",
@@ -794,9 +773,6 @@ fn invoke_codex(
     Ok(BatchResult {
         value,
         thread_id: events.thread_id,
-        provider_request_id: None,
-        usage: None,
-        retry_count: 0,
     })
 }
 
@@ -1000,49 +976,21 @@ fn parse_events(reader: impl BufRead) -> EventSummary {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            Some("turn.completed") => summary.saw_turn_completed = true,
-            Some("turn.failed" | "error") => summary.saw_error = true,
+            Some("turn.completed" | "turn.failed") => {
+                if let Some(tokens) = value.get("usage").and_then(usage::codex_usage) {
+                    summary.usage = Some(tokens);
+                }
+                if value["type"] == "turn.completed" {
+                    summary.saw_turn_completed = true;
+                } else {
+                    summary.saw_error = true;
+                }
+            }
+            Some("error") => summary.saw_error = true,
             _ => {}
         }
     }
     summary
-}
-
-fn payload_for_batch(payload: &Value, expected_ids: &[String]) -> Result<Value> {
-    let expected = expected_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let mut payload = payload.clone();
-    let object = payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("agent_output_invalid: Agent 任务载荷无效"))?;
-    let segments = object
-        .get("segments")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("agent_batch_incomplete: Agent 任务缺少字幕段"))?
-        .iter()
-        .filter(|segment| {
-            segment
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| expected.contains(id))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if segments.len() != expected_ids.len() {
-        bail!("agent_batch_incomplete: Agent 批次字幕段不完整")
-    }
-    object.insert("segments".to_owned(), Value::Array(segments));
-    object.insert(
-        "runnerRequirements".to_owned(),
-        json!({
-            "baseVersionId": "Return the exact task baseVersionId.",
-            "processedSegmentIds": "Return every supplied segment ID exactly once.",
-            "scope": "Suggestions may only reference supplied segment IDs."
-        }),
-    );
-    Ok(payload)
 }
 
 fn output_schema(kind: &str, base_version_id: &str) -> Value {
@@ -1121,13 +1069,19 @@ fn normalize_batch_result(payload: &Value, result: &mut Value) -> usize {
     let Some(patches) = result.get_mut("patches").and_then(Value::as_array_mut) else {
         return 0;
     };
-    let before = patches.len();
-    patches.retain(|patch| {
+    let has_text = |patch: &Value| {
         patch
             .get("after")
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
-    });
+    };
+    // Only an explicitly empty proofread response means no changes. Leave a
+    // wholly invalid batch intact so validation rejects it, including on resume.
+    if kind == "proofread" && !patches.iter().any(has_text) {
+        return 0;
+    }
+    let before = patches.len();
+    patches.retain(has_text);
     before - patches.len()
 }
 
@@ -1143,29 +1097,11 @@ fn validate_batch_result(payload: &Value, expected_ids: &[String], result: &Valu
     if result_base != base {
         bail!("agent_project_version_conflict: Agent 结果版本与任务基线不一致")
     }
-    let processed = result
-        .get("processedSegmentIds")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("agent_batch_incomplete: Agent 结果缺少已处理字幕段"))?;
-    let mut processed_ids = BTreeSet::new();
     let expected = expected_ids
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    for value in processed {
-        let id = value
-            .as_str()
-            .ok_or_else(|| anyhow!("agent_output_invalid: 已处理字幕段 ID 无效"))?;
-        if !processed_ids.insert(id) {
-            bail!("agent_segment_duplicate: Agent 结果重复声明字幕段")
-        }
-        if !expected.contains(id) {
-            bail!("agent_segment_unauthorized: Agent 结果包含批次外字幕段")
-        }
-    }
-    if processed_ids != expected {
-        bail!("agent_batch_incomplete: Agent 未确认处理批次中的全部字幕段")
-    }
+    crate::patches::validate_processed_segments(&expected, result)?;
     let kind = payload
         .get("kind")
         .and_then(Value::as_str)
@@ -1243,6 +1179,9 @@ fn validate_batch_result(payload: &Value, expected_ids: &[String], result: &Valu
             bail!("agent_output_invalid: Agent 建议文本不能为空")
         }
     }
+    if kind == "translate" && seen != expected {
+        bail!("agent_batch_incomplete: 翻译批次必须逐段返回全部目标字幕")
+    }
     Ok(())
 }
 
@@ -1276,6 +1215,24 @@ fn aggregate_results(payload: &Value, results: &[Value]) -> Result<Value> {
                 .iter()
                 .cloned(),
         );
+    }
+    if kind == "proofread" && items.is_empty() {
+        let mut processed = Vec::new();
+        for result in results {
+            if result.get("segments").is_some()
+                || ["taskId", "projectId", "kind"].iter().any(|field| {
+                    result.get(*field).is_some() && result.get(*field) != payload.get(*field)
+                })
+            {
+                bail!("agent_output_invalid: 校对结果与当前任务不匹配")
+            }
+            let ids = result
+                .get("processedSegmentIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("agent_batch_incomplete: 校对批次缺少已处理字幕段"))?;
+            processed.extend(ids.iter().cloned());
+        }
+        return Ok(json!({"baseVersionId":base, "processedSegmentIds":processed, "patches":[]}));
     }
     Ok(json!({"baseVersionId":base,key:items}))
 }
@@ -1593,10 +1550,15 @@ fn cancel_requested(db: &Connection, run_id: &str, task_id: &str) -> Result<bool
 fn mark_run_submitting(db: &Connection, run_id: &str, expected_attempt_count: u32) -> Result<()> {
     let changed = db.execute(
         "UPDATE agent_runs
-         SET status='submitting',progress=0.95,updated_at=?2
+         SET status='submitting',progress=0.95,updated_at=?2,usage_json=?4
          WHERE id=?1 AND status='running' AND attempt_count=?3
                AND cancel_requested_at IS NULL",
-        params![run_id, now(), expected_attempt_count],
+        params![
+            run_id,
+            now(),
+            expected_attempt_count,
+            load(db, run_id)?.usage.map(|v| v.to_string())
+        ],
     )?;
     if changed != 1 {
         bail!("agent_run_cancelled: AI 辅助任务在提交结果前已取消或状态已变化")
@@ -1657,9 +1619,16 @@ fn finalize_worker_error(
     let changed = tx.execute(
         "UPDATE agent_runs
          SET status='failed',worker_pid=NULL,error_code=?2,error_message=?3,
-             completed_at=?4,updated_at=?4
+             completed_at=?4,updated_at=?4,usage_json=?6
          WHERE id=?1 AND status IN ('running','submitting') AND attempt_count=?5",
-        params![run_id, code, message, &timestamp, expected_attempt_count],
+        params![
+            run_id,
+            code,
+            message,
+            &timestamp,
+            expected_attempt_count,
+            run.usage.map(|v| v.to_string())
+        ],
     )?;
     if changed > 0 {
         tx.execute(
@@ -1758,7 +1727,7 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo codex-cli 0.145.0\r\n  exit /b 0\r\n)\r\nif \"%~1\"==\"login\" (\r\n  echo Logged in using ChatGPT\r\n  exit /b 0\r\n)\r\n> result.json echo {{\"baseVersionId\":\"{base_version_id}\",\"processedSegmentIds\":[\"{segment_id}\"],\"patches\":[{{\"segmentId\":\"{segment_id}\",\"before\":\"hello\",\"after\":\"hello.\",\"reason\":\"fake codex integration\",\"confidence\":0.9}}]}}\r\necho {{\"type\":\"thread.started\",\"thread_id\":\"fake-thread\"}}\r\necho {{\"type\":\"turn.completed\"}}\r\nexit /b 0\r\n"
+                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo codex-cli 0.145.0\r\n  exit /b 0\r\n)\r\nif \"%~1\"==\"login\" (\r\n  echo Logged in using ChatGPT\r\n  exit /b 0\r\n)\r\n> result.json echo {{\"baseVersionId\":\"{base_version_id}\",\"processedSegmentIds\":[\"{segment_id}\"],\"patches\":[{{\"segmentId\":\"{segment_id}\",\"before\":\"hello\",\"after\":\"hello.\",\"reason\":\"fake codex integration\",\"confidence\":0.9}}]}}\r\necho {{\"type\":\"thread.started\",\"thread_id\":\"fake-thread\"}}\r\necho {{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":100,\"cached_input_tokens\":30,\"output_tokens\":20}}}}\r\nexit /b 0\r\n"
             ),
         )
         .unwrap();
@@ -1930,6 +1899,34 @@ mod tests {
     }
 
     #[test]
+    fn translation_requires_actual_patches_for_every_id_before_completing_the_batch() {
+        let ids: Vec<_> = (0..61).map(|i| format!("s-{i}")).collect();
+        let batches = batching::split(&ids, &[5; 61], false).unwrap();
+        assert_eq!(batches[1].len(), 1);
+        let first = &batches[0];
+        let payload = json!({
+            "kind":"translate", "baseVersionId":"v-1",
+            "segments":first.iter().map(|id| json!({"id":id,"text":"hello"})).collect::<Vec<_>>()
+        });
+        let patch = |id: &String| {
+            json!({
+                "segmentId":id,"before":"hello","after":"你好","reason":"translation","confidence":0.9
+            })
+        };
+        let mut result = json!({
+            "baseVersionId":"v-1","processedSegmentIds":first,
+            "patches":first.iter().take(59).map(patch).collect::<Vec<_>>()
+        });
+        let error = validate_batch_result(&payload, first, &result).unwrap_err();
+        assert_eq!(contracts::error_code(&error), "agent_batch_incomplete");
+        result["patches"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, patch(&first[59]));
+        validate_batch_result(&payload, first, &result).unwrap();
+    }
+
+    #[test]
     fn blank_review_suggestions_are_omitted_before_validation() {
         let payload = json!({
             "kind":"proofread","baseVersionId":"v-1",
@@ -1947,6 +1944,57 @@ mod tests {
         assert_eq!(normalize_batch_result(&payload, &mut result), 1);
         validate_batch_result(&payload, &ids, &result).unwrap();
         assert_eq!(result["patches"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn invalid_proofread_suggestions_cannot_be_normalized_into_no_changes() {
+        let payload = json!({
+            "kind":"proofread","baseVersionId":"v",
+            "segments":[{"id":"s","text":"hello"}]
+        });
+        for after in [json!("   "), Value::Null, json!(3)] {
+            let mut result = json!({
+                "baseVersionId":"v", "processedSegmentIds":["s"],
+                "patches":[{"segmentId":"s","before":"hello","after":after}]
+            });
+            normalize_batch_result(&payload, &mut result);
+            assert!(validate_batch_result(&payload, &["s".into()], &result).is_err());
+        }
+    }
+
+    #[test]
+    fn completed_proofread_batches_without_suggestions_finish_without_redispatch() -> Result<()> {
+        let (temp, mut db, project, _, first) = database_fixture();
+        let second = project::add_segment(&mut db, &project.id, 1.0, 2.0, "world".into(), None)?;
+        let task = tasks::create(&mut db, &project.id, "proofread", None)?;
+        let run = insert_test_run(&mut db, &task, &project.id, &first, "running", &now());
+        let result = |id: &str| {
+            json!({
+                "baseVersionId":task.base_version_id, "processedSegmentIds":[id], "patches":[]
+            })
+            .to_string()
+        };
+        db.execute("UPDATE agent_runs SET batch_count=2 WHERE id=?1", [&run])?;
+        db.execute(
+            "UPDATE agent_run_batches SET status='completed',result_json=?2 WHERE run_id=?1",
+            params![&run, result(&first)],
+        )?;
+        db.execute(
+            "INSERT INTO agent_run_batches(id,run_id,ordinal,status,segment_ids_json,result_json,created_at,updated_at)
+             VALUES(?1,?2,1,'completed',?3,?4,?5,?5)",
+            params![new_id("arb"), &run, json!([second.id]).to_string(), result(&second.id), now()],
+        )?;
+        let config = RunnerConfig {
+            executable: temp.path().join("missing.exe"),
+            temp_root: temp.path().join("agent-temp"),
+        };
+        execute_run_with_config(&mut db, &run, &config)?;
+        assert_eq!(load(&db, &run)?.status, "completed");
+        assert_eq!(
+            crate::patches::load_by_task(&db, &task.id)?.status,
+            "no_changes"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1987,6 +2035,12 @@ mod tests {
         let summary = parse_events(BufReader::new(&raw[..]));
         assert_eq!(summary.thread_id.as_deref(), Some("thread-1"));
         assert!(summary.saw_turn_completed);
+        assert!(summary.usage.is_none());
+        let failed = parse_events(
+            br#"{"type":"turn.failed","usage":{"input_tokens":100,"text":"private"}}"#.as_slice(),
+        );
+        assert_eq!(failed.usage, Some(json!({"input_tokens":100})));
+        assert!(failed.saw_error);
         assert!(!summary.saw_error);
     }
 
@@ -2019,12 +2073,54 @@ mod tests {
         let run = load(&database, &run_id).unwrap();
         assert_eq!(run.status, "completed");
         assert_eq!(run.codex_thread_id.as_deref(), Some("fake-thread"));
+        let usage = run.usage.as_ref().unwrap();
+        assert_eq!(usage["total_tokens"], 120);
+        assert_eq!(usage["cached_input_tokens"], 30);
+        assert_eq!(usage["complete"], true);
         assert_eq!(run.batches[0].status, "completed");
         let reloaded = project::load(&database, &project.id).unwrap();
         assert_eq!(reloaded.transcript.segments[0].text, "hello");
         assert_eq!(reloaded.tasks[0].status, "review");
         assert_eq!(reloaded.patch_sets[0].status, "pending_review");
         assert_eq!(reloaded.patch_sets[0].items[0].after_text, "hello.");
+    }
+
+    #[test]
+    fn rejected_batch_keeps_reported_usage_without_submitting_edits() {
+        let (temp, mut database, project, task, segment_id) = database_fixture();
+        let run_id = insert_test_run(
+            &mut database,
+            &task,
+            &project.id,
+            &segment_id,
+            "running",
+            &now(),
+        );
+        let config = RunnerConfig {
+            executable: fake_codex_script(
+                temp.path(),
+                task.base_version_id.as_deref().unwrap(),
+                "other-segment",
+            ),
+            temp_root: temp.path().join("agent-temp"),
+        };
+        let error = execute_run_with_config(&mut database, &run_id, &config).unwrap_err();
+        let failure = error.downcast_ref::<ClaimedRunFailure>().unwrap();
+        finalize_worker_error(
+            &mut database,
+            &run_id,
+            failure.run_attempt_count,
+            Some(&failure.lease_id),
+            &error,
+        )
+        .unwrap();
+        let run = load(&database, &run_id).unwrap();
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.batches[0].status, "failed");
+        assert_eq!(run.usage.unwrap()["total_tokens"], 120);
+        let reloaded = project::load(&database, &project.id).unwrap();
+        assert!(reloaded.patch_sets.is_empty());
+        assert_eq!(reloaded.transcript.segments[0].text, "hello");
     }
 
     #[test]

@@ -19,7 +19,7 @@ type Props = {
   endTime: number;
   contextLabel: string | null;
   onClose: () => void;
-  onConfirm: (selection: AiExecutionSelection, approvalId?: string) => void | Promise<void>;
+  onConfirm: (selection: AiExecutionSelection, approvalId?: string, maxNewBatches?: number) => void | Promise<void>;
 };
 
 const formatTime = (seconds: number) => `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
@@ -75,14 +75,18 @@ export default function AiExecutionConfirm(props: Props) {
   useEffect(() => { setConfirmation(null); setSendError(null); }, [scopeKey, mode, serviceId, modelId, service?.revision, ai.environment?.network.revision]);
   const preflight = useAiSendPreview(spec);
   const preview = preflight.preview;
-  const confirmationKey = mode === "copy_prompt" ? JSON.stringify(props.scope) : preview?.approvalId ?? null;
+  const [ceiling, setCeiling] = useState<string | null>(null);
+  const needed = preview ? preview.batchCount - preview.reusedBatchCount : 0;
+  const limit = ceiling ?? String(needed);
+  const withinBudget = limit !== "" && Number.isInteger(Number(limit)) && Number(limit) >= needed && Number(limit) <= 4294967295;
+  const confirmationKey = mode === "copy_prompt" ? JSON.stringify(props.scope) : preview && withinBudget ? JSON.stringify([preview.approvalId, limit]) : null;
   const confirmed = confirmationKey !== null && confirmation === confirmationKey;
   const canSubmit = confirmed && (mode === "copy_prompt" || Boolean(preview)) && !sending;
   const submit = async () => {
     if (!canSubmit || inFlight.current) return;
     inFlight.current = true;
     setSending(true); setSendError(null);
-    try { await props.onConfirm(selection, preview?.approvalId); }
+    try { await props.onConfirm(selection, preview?.approvalId, preview ? Number(limit) : undefined); }
     catch (cause) {
       if (requiresNewApproval(cause)) {
         setConfirmation(null); preflight.retry(); setSendError(approvalRecoveryMessage);
@@ -117,7 +121,16 @@ export default function AiExecutionConfirm(props: Props) {
       </label>
       {service.connectionState !== "ready" && <p className="ai-service-note"><CircleAlert aria-hidden="true" size={15}/><span>此服务尚未通过最近一次连接测试；仍可继续执行。</span></p>}
     </div>}
-    <dl className="ai-execution-scope"><div><dt>接收方</dt><dd>{preview ? `${preview.receiver} / ${preview.model ?? "模型未核实"}${preview.endpoint ? ` / ${preview.endpoint}` : ""}` : mode === "copy_prompt" ? "由手工交接决定" : "等待 Core 预检"}</dd></div><div><dt>文本范围</dt><dd>{preview?.segmentCount ?? props.segmentCount} 段 · {(preview?.characterCount ?? props.characterCount).toLocaleString()} 字符 · {formatTime(preview?.startTime ?? props.startTime)}—{formatTime(preview?.endTime ?? props.endTime)}</dd></div>{props.contextLabel && <div><dt>辅助文本</dt><dd>{props.contextLabel}</dd></div>}<div><dt>费用提示</dt><dd>{mode === "api" ? "可能产生 API 用量；SiaoCut 不估算厂商费用。" : mode === "codex" ? "可能消耗订阅额度或 API 用量；接收方和模型未核实，可能使用远程模型。" : "由手工选择的接收方决定，可能消耗额度或产生费用。"}</dd></div></dl>
+    <dl className="ai-execution-scope"><div><dt>接收方</dt><dd>{preview ? `${preview.receiver} / ${preview.model ?? "模型未核实"}${preview.endpoint ? ` / ${preview.endpoint}` : ""}` : mode === "copy_prompt" ? "由手工交接决定" : "等待 Core 预检"}</dd></div><div><dt>文本范围</dt><dd>{preview?.segmentCount ?? props.segmentCount} 段 · {(preview?.characterCount ?? props.characterCount).toLocaleString()} 字符 · {formatTime(preview?.startTime ?? props.startTime)}—{formatTime(preview?.endTime ?? props.endTime)}</dd></div>{props.contextLabel && <div><dt>辅助文本</dt><dd>{props.contextLabel}</dd></div>}{preview && <div>
+      <dt>发送批次</dt>
+      <dd className="ai-batch-budget">
+        <span>本次 {needed} 批{preview.reusedBatchCount > 0 && ` · 复用 ${preview.reusedBatchCount} 批`}</span>
+        <label>上限 <input type="number" aria-label="本次发送批次上限" min="0" step="1" disabled={sending}
+          value={limit} onChange={event => { setConfirmation(null); setCeiling(event.target.value); }}/></label>
+        {!withinBudget && <span role="alert">至少需要 {needed} 批，当前不会发送。</span>}
+      </dd>
+    </div>}
+    <div><dt>费用提示</dt><dd>{mode === "api" ? "可能产生 API 用量；SiaoCut 不估算厂商费用。" : mode === "codex" ? "可能消耗订阅额度或 API 用量；接收方和模型未核实，可能使用远程模型。" : "由手工选择的接收方决定，可能消耗额度或产生费用。"}</dd></div></dl>
     {preview && <details className="ai-payload-preview"><summary>查看实际发送文本、术语和结构约束</summary><pre tabIndex={0}>{preview.payloadJson}</pre></details>}
     {spec && !preview && !preflight.error && <p role="status">正在生成实际发送预检…</p>}
     {(preflight.error || sendError) && <p role="alert">{preflight.error ?? sendError}<button className="button quiet" onClick={() => { setConfirmation(null); setSendError(null); preflight.retry(); }}>重新预检</button></p>}

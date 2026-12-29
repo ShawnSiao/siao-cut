@@ -678,18 +678,19 @@ export async function mockRun(args: string[]): Promise<CoreEnvelope> {
   if (command === "transcript" && subcommand === "offset") {
     const segmentIds = args.flatMap((value, index) => value === "--segment" ? [args[index + 1]] : []);
     const delta = Number(args[args.indexOf("--delta") + 1]);
+    const selected = new Set(segmentIds);
     if (!Number.isFinite(delta) || delta === 0 || !segmentIds.length) throw new Error("批量偏移参数无效");
     for (const segment of mockProject.transcript.segments) {
-      if (segmentIds.includes(segment.id) && segment.start + delta < 0) throw new Error("偏移后字幕时间无效");
+      if (selected.has(segment.id) && segment.start + delta < 0) throw new Error("偏移后字幕时间无效");
     }
     recordMockSnapshot();
     for (const segment of mockProject.transcript.segments) {
-      if (!segmentIds.includes(segment.id)) continue;
+      if (!selected.has(segment.id)) continue;
       segment.start += delta;
       segment.end += delta;
     }
     let shifted = 0;
-    mockProject.transcript.words.forEach((word) => { if (segmentIds.includes(word.segmentId)) { word.start += delta; word.end += delta; shifted += 1; } });
+    mockProject.transcript.words.forEach((word) => { if (selected.has(word.segmentId)) { word.start += delta; word.end += delta; shifted += 1; } });
     const impact = mockStructureImpact();
     impact.wordsShifted = shifted;
     return finishMockStructureEdit("offset", segmentIds, null, [], impact);
@@ -741,7 +742,7 @@ export async function mockRun(args: string[]): Promise<CoreEnvelope> {
     if (mockProject.transcript.segments.length && !args.includes("--confirm-replace"))
       throw new Error("transcription_apply_confirmation_required: 重新生成字幕前必须明确确认替换当前字幕");
     const language = valueAfter("--language");
-    if (language === "en" || language === "zh") mockProject.transcript.sourceLanguage = language;
+    if (language === "en" || language === "zh" || language === "zh-Hans") mockProject.transcript.sourceLanguage = language === "zh-Hans" ? "zh" : language;
     if (args.includes("--confirm-replace")) {
       const versionId = `v-quick-${Date.now()}`;
       mockProject.versions.push({ id: versionId, reason: "whisper.cpp 本地转录", createdAt: new Date().toISOString() });
@@ -1502,8 +1503,21 @@ export async function mockEditingRequest(request: import("./generated/core-contr
       case "split": args = ["transcript","split",id,op.segmentId,"--text-offset",String(op.textOffset),"--at",String(op.at)]; break;
       case "merge": args = ["transcript","merge",id,op.firstId,op.secondId]; break;
       case "timing": args = ["transcript","timing",id,op.segmentId,"--start",String(op.start),"--end",String(op.end)]; break;
+      case "offset_selection": {
+        if (p.transcript.segments.length !== op.segmentCount) return fail("editing_version_conflict", "字幕列表已变化，请重新选择");
+        const tail = op.segmentCount % 32;
+        if (op.mask.length !== Math.ceil(op.segmentCount / 32) || !op.mask.some(Boolean) || (tail && op.mask[op.mask.length - 1] >>> tail)) return fail("invalid_request", "字幕选区无效");
+        const picked = p.transcript.segments.filter((_, i) => op.mask[i >>> 5] & (1 << (i % 32)));
+        args = ["transcript", "offset", id, ...picked.flatMap(s => ["--segment", s.id]), "--delta", String(op.delta)];
+        break;
+      }
+      case "offset_all":
+        if (p.transcript.segments.length !== op.segmentCount) return fail("editing_version_conflict", "所选字幕数量已变化，请重新选择");
+        args = ["transcript", "offset", id, ...p.transcript.segments.flatMap(({ id }) => ["--segment", id]), "--delta", String(op.delta)];
+        break;
       case "offset": args = ["transcript","offset",id,...op.segmentIds.flatMap((segmentId) => ["--segment",segmentId]),"--delta",String(op.delta)]; break;
       case "replace": args = ["transcript","replace",id,"--find",op.search,"--replace",op.replacement]; break;
+      case "move_history": args = ["project", op.undo ? "undo" : "redo", id]; break;
       case "undo": case "redo": args = ["project",op.kind,id]; break;
       case "restore": args = ["project","restore",id,op.versionId]; break;
       case "canvas": args = ["canvas","set",id,"--aspect-ratio",op.aspectRatio,"--framing",op.framing]; break;
@@ -1514,6 +1528,7 @@ export async function mockEditingRequest(request: import("./generated/core-contr
     }
     const response = await mockRun(args);
     if (response.status === "error") return response;
+    if (op.kind === "move_history") delete response.project;
     response.versionId = mockProject.history.currentVersionId; response.mutationId = m.mutationId;
     previewMutationReceipts.set(m.mutationId, { request: JSON.stringify(m), response: structuredClone(response) });
     return response;
@@ -1536,6 +1551,12 @@ export async function mockEditingRequest(request: import("./generated/core-contr
   const segment = d.field === "source" ? project.transcript.segments.find((s) => s.id === d.segmentId) : project.translations[d.field.slice(12)]?.segments.find((s) => s.segmentId === d.segmentId);
   if (!segment || segment.text !== d.baseText) return fail("editing_content_conflict", "字幕已变化，请核对草稿");
   if (!d.text.trim()) return fail("editing_text_empty", "字幕文本不能为空");
+  if (d.field === "source" && segment.text === d.text && project.history.currentVersionId) {
+    const receipt = { mutationId: request.edit.mutationId, projectId: d.projectId, versionId: project.history.currentVersionId, segmentId: d.segmentId, field: d.field, text: d.text, history: project.history, version: null, changedDomains: [] };
+    updateJournal(true);
+    previewReceipts.set(key, { request: raw, receipt });
+    return ok({ editReceipt: receipt });
+  }
   recordMockSnapshot(); segment.text = d.text;
   if (d.field === "source") markTextDependentsStale(project, [d.segmentId]);
   else {

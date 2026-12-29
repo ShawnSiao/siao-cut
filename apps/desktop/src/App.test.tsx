@@ -158,6 +158,26 @@ describe("SiaoCut review workbench", () => {
     expect(resolveFocusCaptionText("bilingual", "原文", "", "暂无译文")).toEqual({ primary: "原文", secondary: "暂无译文", missingTranslation: true });
   });
 
+  it("keeps Simplified Chinese for local transcription and one-click editing across mode changes", async () => {
+    render(<App />);
+    const settings = await selectAdvancedTranscriptionMode("quick");
+    const language = within(settings).getByRole("combobox", { name: "素材语言" });
+    expect(language).toHaveValue("auto");
+    expect(within(language).getByRole("option", { name: "中文" })).toHaveValue("zh");
+    expect(within(language).getByRole("option", { name: "简体中文" })).toHaveValue("zh-Hans");
+    fireEvent.change(language, { target: { value: "zh-Hans" } });
+    const mode = within(settings).getByRole("combobox", { name: "转写模式" });
+    fireEvent.change(mode, { target: { value: "multispeaker" } });
+    expect(language).toHaveValue("zh");
+    expect(within(language).queryByRole("option", { name: "简体中文" })).not.toBeInTheDocument();
+    fireEvent.change(mode, { target: { value: "quick" } });
+    expect(language).toHaveValue("zh-Hans");
+    expect(localStorage.getItem(TRANSCRIPTION_LANGUAGE_STORAGE_KEY)).toBe("zh-Hans");
+    fireEvent.click(within(settings).getByRole("button", { name: "关闭环境配置" }));
+    await clickReadyButton("一键成片");
+    expect(screen.getByRole("combobox", { name: "素材语言 · 一键成片" })).toHaveValue("zh-Hans");
+  });
+
   it("persists source language independently and creates the selected Agent workflow", async () => {
     render(<App />);
     const newProject = await screen.findByRole("button", { name: "新建项目" });
@@ -621,7 +641,7 @@ describe("SiaoCut review workbench", () => {
     render(<App />);
     expect(await screen.findByRole("heading", { name: "发布口播 · 草稿" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "字幕文稿" })).toBeInTheDocument();
-    expect(screen.getByText("字幕时间轴")).toBeInTheDocument();
+    expect(await screen.findByText("字幕时间轴")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "展开时间线" }));
     expect(screen.getByRole("button", { name: "精细编辑" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("slider", { name: "缩放比例" })).toHaveValue("160");
@@ -1348,6 +1368,8 @@ describe("SiaoCut review workbench", () => {
   });
 
   it("prepares the selected transcription profile and resumes the original transcription", async () => {
+    localStorage.setItem(TRANSCRIPTION_LANGUAGE_STORAGE_KEY, "zh-Hans");
+    const startWhisper = vi.spyOn(backgroundTaskClient, "startWhisper");
     const emptyProject = structuredClone(sampleProject);
     emptyProject.media.sourcePath = "D:\\Media\\local-resource-test.mp4";
     emptyProject.transcript = { sourceLanguage: "auto", segments: [], words: [] };
@@ -1380,12 +1402,14 @@ describe("SiaoCut review workbench", () => {
     fireEvent.click(start);
     const setup = await screen.findByRole("dialog", { name: "准备 SiaoCut" });
     expect(within(setup).getByRole("radio", { name: /标准/ })).toBeChecked();
+    expect(within(setup).getByText("128.0 GB")).toBeVisible();
     fireEvent.click(within(setup).getByRole("radio", { name: /高质量/ }));
     await waitFor(() => expect(within(setup).getByRole("radio", { name: /高质量/ })).toBeChecked());
     fireEvent.click(within(setup).getByRole("button", { name: "准备并继续" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "准备 SiaoCut" })).not.toBeInTheDocument());
     expect(await screen.findByText(/转写任务已登记/)).toBeInTheDocument();
+    expect(startWhisper.mock.calls[0][2]).toBe("zh-Hans");
   });
 
   it("cancels a URL import without a project and only resumes explicitly", async () => {
@@ -1636,7 +1660,7 @@ describe("SiaoCut review workbench", () => {
     const option = (await screen.findByText("平衡 · 推荐")).closest("article");
     expect(option).not.toBeNull();
     fireEvent.click(within(option!).getByRole("button", { name: "下载" }));
-    await waitFor(() => expect(screen.getByText("模型已下载并通过 SHA-256 校验，可以开始本地转录。")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("模型已下载并通过 SHA-256 校验，可以开始本地转写。")).toBeInTheDocument());
     expect(within(option!).getByText("使用中")).toBeInTheDocument();
 
     fireEvent.click(within(option!).getByRole("button", { name: "移除" }));
@@ -1697,6 +1721,8 @@ describe("SiaoCut review workbench", () => {
   });
 
   it("runs the explicit MOSS mode and exposes speaker review without word-cut claims", async () => {
+    localStorage.setItem(TRANSCRIPTION_LANGUAGE_STORAGE_KEY, "zh-Hans");
+    const startMoss = vi.spyOn(backgroundTaskClient, "startTranscription");
     render(<App />);
     await clickReadyButton("新建项目");
     const runtime = await selectAdvancedTranscriptionMode("multispeaker");
@@ -1706,6 +1732,7 @@ describe("SiaoCut review workbench", () => {
     await waitFor(() => expect(start).toBeEnabled());
     fireEvent.click(start);
     await waitFor(() => expect(screen.getByText(/结果已应用为可恢复版本/)).toBeInTheDocument());
+    expect(startMoss).toHaveBeenCalledWith(expect.objectContaining({ language: "zh" }));
     expect(await screen.findByRole("region", { name: "多人转写复核" })).toHaveTextContent("快速人物切换");
     expect(screen.getByText("当前结果没有词级时间戳")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "创建词范围软剪辑" })).not.toBeInTheDocument();

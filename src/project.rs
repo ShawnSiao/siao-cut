@@ -21,14 +21,23 @@ use std::{
 };
 
 pub fn load(db: &Connection, id: &str) -> Result<Project> {
-    load_with_history(db, id, true)
+    read_project(db, id, ProjectView::Full)
 }
 
 pub fn load_workspace(db: &Connection, id: &str) -> Result<Project> {
-    load_with_history(db, id, false)
+    read_project(db, id, ProjectView::Workspace)
 }
 
-fn load_with_history(db: &Connection, id: &str, include_history: bool) -> Result<Project> {
+#[derive(PartialEq)]
+enum ProjectView {
+    Full,
+    Workspace,
+    // Restore and Agent baselines need review state, but never use derived diagnostics.
+    Snapshot,
+}
+
+fn read_project(db: &Connection, id: &str, view: ProjectView) -> Result<Project> {
+    let include_history = view != ProjectView::Workspace;
     let base: (String, String, String, String, String, String, String, String) = db
         .query_row(
             "SELECT id,title,created_at,updated_at,source_language,canvas_aspect_ratio,canvas_framing,subtitle_style_json FROM projects WHERE id=?1",
@@ -228,7 +237,7 @@ fn load_with_history(db: &Connection, id: &str, include_history: bool) -> Result
             Vec::new()
         },
     };
-    if include_history {
+    if view == ProjectView::Full {
         project.speech_insights = speech::analyze(&project.transcript);
         project.subtitle_quality = subtitle_quality::inspect_with_language(
             &project.transcript.segments,
@@ -236,7 +245,9 @@ fn load_with_history(db: &Connection, id: &str, include_history: bool) -> Result
             &project.transcript.source_language,
         );
     }
-    project.timeline = timeline::build(&project);
+    if view != ProjectView::Snapshot {
+        project.timeline = timeline::build(&project);
+    }
     Ok(project)
 }
 
@@ -432,40 +443,44 @@ pub(crate) fn snapshot_with_group(
         reason: reason.to_owned(),
         created_at: now(),
     };
-    let mut snapshot = serde_json::to_value(load(tx, project_id)?)?;
-    if let Value::Object(object) = &mut snapshot {
-        object.insert(
-            "speakerTrack".into(),
-            serde_json::to_value(speaker::load_track(tx, project_id)?)?,
-        );
-        let summary = tx
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot {
+        #[serde(flatten)]
+        project: Project,
+        speaker_track: speaker::SpeakerTrack,
+        summary: Option<String>,
+        task_segments: Vec<Value>,
+    }
+    let task_segments = tx
+        .prepare(
+            "SELECT ts.task_id,ts.segment_id,ts.source_hash,ts.ordinal
+             FROM task_segments ts
+             JOIN tasks t ON t.id=ts.task_id
+             WHERE t.project_id=?1
+             ORDER BY ts.task_id,ts.ordinal",
+        )?
+        .query_map([project_id], |row| {
+            Ok(json!({
+                "taskId": row.get::<_, String>(0)?,
+                "segmentId": row.get::<_, String>(1)?,
+                "sourceHash": row.get::<_, String>(2)?,
+                "ordinal": row.get::<_, i64>(3)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let raw = serde_json::to_string(&Snapshot {
+        project: read_project(tx, project_id, ProjectView::Snapshot)?,
+        speaker_track: speaker::load_track(tx, project_id)?,
+        summary: tx
             .query_row(
                 "SELECT text FROM summaries WHERE project_id=?1",
                 [project_id],
                 |row| row.get::<_, String>(0),
             )
-            .optional()?;
-        object.insert("summary".into(), serde_json::to_value(summary)?);
-        let task_segments = tx
-            .prepare(
-                "SELECT ts.task_id,ts.segment_id,ts.source_hash,ts.ordinal
-                 FROM task_segments ts
-                 JOIN tasks t ON t.id=ts.task_id
-                 WHERE t.project_id=?1
-                 ORDER BY ts.task_id,ts.ordinal",
-            )?
-            .query_map([project_id], |row| {
-                Ok(json!({
-                    "taskId": row.get::<_, String>(0)?,
-                    "segmentId": row.get::<_, String>(1)?,
-                    "sourceHash": row.get::<_, String>(2)?,
-                    "ordinal": row.get::<_, i64>(3)?
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        object.insert("taskSegments".into(), Value::Array(task_segments));
-    }
-    let raw = serde_json::to_string(&snapshot)?;
+            .optional()?,
+        task_segments,
+    })?;
     let cursor = tx
         .query_row(
             "SELECT cursor_index FROM project_history WHERE project_id=?1",
@@ -520,7 +535,7 @@ fn retire_history(tx: &Connection, project_id: &str, predicate: &str) -> Result<
         UNION SELECT base_version_id FROM export_jobs WHERE project_id=?1
         UNION SELECT base_version_id FROM speaker_jobs WHERE project_id=?1
         UNION SELECT base_version_id FROM media_artifacts WHERE project_id=?1
-        UNION SELECT base_version_id FROM ai_send_approvals WHERE project_id=?1
+        UNION SELECT base_version_id FROM ai_send_approvals WHERE project_id=?1 AND run_id IS NOT NULL
         UNION SELECT base_version_id FROM editing_drafts WHERE project_id=?1 AND discarded=0
     )";
     tx.execute(&format!("UPDATE versions SET active_history=0,history_index=-rowid WHERE {selected} AND {pinned}"), [project_id])?;
@@ -852,9 +867,11 @@ pub fn edit_segment(
     if text.trim().is_empty() {
         bail!("字幕文本不能为空")
     }
-    mutate_with_snapshot(db, project_id, "编辑原文", |tx| {
-        edit_segment_in_transaction(tx, project_id, segment_id, &text)
-    })?;
+    let tx = crate::write_transaction::WriteTransaction::begin(db)?;
+    if edit_segment_in_transaction(&tx, project_id, segment_id, &text)? {
+        snapshot_in_transaction(&tx, project_id, "编辑原文")?;
+    }
+    tx.commit()?;
     select_segments(db, project_id)?
         .into_iter()
         .find(|segment| segment.id == segment_id)
@@ -866,13 +883,13 @@ pub(crate) fn edit_segment_in_transaction(
     project_id: &str,
     segment_id: &str,
     text: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let count = tx.execute(
-        "UPDATE segments SET text=?3 WHERE id=?1 AND project_id=?2",
+        "UPDATE segments SET text=?3 WHERE id=?1 AND project_id=?2 AND text<>?3",
         params![segment_id, project_id, &text],
     )?;
     if count == 0 {
-        bail!("字幕段不存在：{segment_id}")
+        return Ok(false);
     }
     translation::invalidate_segments(tx, project_id, &[segment_id])?;
     tx.execute(
@@ -883,7 +900,7 @@ pub(crate) fn edit_segment_in_transaction(
             "UPDATE edits SET status='restored' WHERE project_id=?1 AND segment_id=?2 AND kind='word_cut' AND status='applied'",
             params![project_id, segment_id],
         )?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn replace_all(
@@ -1210,16 +1227,11 @@ fn apply_snapshot_in_transaction(
     snapshot_json: &str,
     history_move: Option<(i64, &str)>,
 ) -> Result<()> {
-    let snapshot: Value = serde_json::from_str(snapshot_json)?;
-    let project: Project = serde_json::from_value(snapshot.clone())?;
-    let restored_glossary_version = if snapshot.get("glossary").is_some() {
-        translation::restore_snapshot(tx, project_id, &project.glossary)?
-    } else {
-        translation::load_glossary(tx, project_id)?.version
-    };
+    let mut snapshot: Value = serde_json::from_str(snapshot_json)?;
+    let has_glossary = snapshot.get("glossary").is_some();
     let speaker_track = snapshot
-        .get("speakerTrack")
-        .map(|value| serde_json::from_value::<speaker::SpeakerTrack>(value.clone()))
+        .get_mut("speakerTrack")
+        .map(|value| serde_json::from_value::<speaker::SpeakerTrack>(value.take()))
         .transpose()?;
     let summary = snapshot
         .get("summary")
@@ -1275,6 +1287,12 @@ fn apply_snapshot_in_transaction(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
+    let project: Project = serde_json::from_value(snapshot)?;
+    let restored_glossary_version = if has_glossary {
+        translation::restore_snapshot(tx, project_id, &project.glossary)?
+    } else {
+        translation::load_glossary(tx, project_id)?.version
+    };
     let existing_task_segments = tx
         .prepare(
             "SELECT ts.task_id,ts.segment_id,ts.source_hash,ts.ordinal
@@ -1332,11 +1350,39 @@ fn apply_snapshot_in_transaction(
         [project_id],
     )?;
     tx.execute("DELETE FROM segments WHERE project_id=?1", [project_id])?;
-    for segment in &project.transcript.segments {
-        tx.execute("INSERT INTO segments(id,project_id,start_seconds,end_seconds,text,confidence) VALUES(?1,?2,?3,?4,?5,?6)",params![&segment.id,project_id,segment.start,segment.end,&segment.text,segment.confidence])?;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO segments(id,project_id,start_seconds,end_seconds,text,confidence)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+        )?;
+        for segment in &project.transcript.segments {
+            insert.execute(params![
+                &segment.id,
+                project_id,
+                segment.start,
+                segment.end,
+                &segment.text,
+                segment.confidence
+            ])?;
+        }
     }
-    for (ordinal, word) in project.transcript.words.iter().enumerate() {
-        tx.execute("INSERT INTO words(id,project_id,segment_id,start_seconds,end_seconds,text,confidence,ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![&word.id,project_id,&word.segment_id,word.start,word.end,&word.text,word.confidence,ordinal as i64])?;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO words(id,project_id,segment_id,start_seconds,end_seconds,text,confidence,ordinal)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        )?;
+        for (ordinal, word) in project.transcript.words.iter().enumerate() {
+            insert.execute(params![
+                &word.id,
+                project_id,
+                &word.segment_id,
+                word.start,
+                word.end,
+                &word.text,
+                word.confidence,
+                ordinal as i64
+            ])?;
+        }
     }
     let restored_segment_ids = project
         .transcript
@@ -1372,16 +1418,16 @@ fn apply_snapshot_in_transaction(
         }
     }
     let mut restored_task_segments = std::collections::BTreeSet::new();
+    let mut insert_task_segment = tx.prepare(
+        "INSERT OR REPLACE INTO task_segments(task_id,segment_id,source_hash,ordinal)
+         VALUES(?1,?2,?3,?4)",
+    )?;
     for (task_id, segment_id, source_hash, ordinal) in task_segments_to_restore {
         if restored_segment_ids.contains(segment_id.as_str()) {
             if !restored_task_segments.insert((task_id.clone(), segment_id.clone())) {
                 continue;
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO task_segments(task_id,segment_id,source_hash,ordinal)
-                 VALUES(?1,?2,?3,?4)",
-                params![task_id, segment_id, source_hash, ordinal],
-            )?;
+            insert_task_segment.execute(params![task_id, segment_id, source_hash, ordinal])?;
         }
     }
     for (language, translation) in &project.translations {
@@ -1399,8 +1445,20 @@ fn apply_snapshot_in_transaction(
                 })
             ],
         )?;
+        let mut insert = tx.prepare(
+            "INSERT INTO translation_segments(project_id,language,segment_id,text,source_hash,status,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        )?;
         for segment in &translation.segments {
-            tx.execute("INSERT INTO translation_segments(project_id,language,segment_id,text,source_hash,status,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![project_id,language,&segment.segment_id,&segment.text,&segment.source_hash,&segment.status,&segment.updated_at])?;
+            insert.execute(params![
+                project_id,
+                language,
+                &segment.segment_id,
+                &segment.text,
+                &segment.source_hash,
+                &segment.status,
+                &segment.updated_at
+            ])?;
         }
     }
     for edit in &project.edits {
@@ -1460,7 +1518,7 @@ fn apply_snapshot_in_transaction(
     Ok(())
 }
 
-fn move_history(db: &mut Connection, project_id: &str, undo: bool) -> Result<Project> {
+pub(crate) fn move_history(db: &mut Connection, project_id: &str, undo: bool) -> Result<()> {
     let tx = crate::write_transaction::WriteTransaction::begin(db)?;
     assert_history_idle(&tx, project_id)?;
     let cursor = tx
@@ -1497,15 +1555,17 @@ fn move_history(db: &mut Connection, project_id: &str, undo: bool) -> Result<Pro
         Some((target.0, if undo { "撤销" } else { "重做" })),
     )?;
     tx.commit()?;
-    load(db, project_id)
+    Ok(())
 }
 
 pub fn undo(db: &mut Connection, project_id: &str) -> Result<Project> {
-    move_history(db, project_id, true)
+    move_history(db, project_id, true)?;
+    load(db, project_id)
 }
 
 pub fn redo(db: &mut Connection, project_id: &str) -> Result<Project> {
-    move_history(db, project_id, false)
+    move_history(db, project_id, false)?;
+    load(db, project_id)
 }
 
 pub(crate) fn select_tasks(db: &Connection, id: &str) -> Result<Vec<Task>> {

@@ -40,6 +40,25 @@ pub struct ProviderFailure {
     pub error: AiError,
     pub provider_request_id: Option<String>,
     pub retry_after: Option<Duration>,
+    pub usage: Option<Value>,
+}
+
+impl ProviderFailure {
+    fn invalid_generation(payload: &Value, request_id: Option<String>) -> Self {
+        Self {
+            error: AiError::InvalidResponse,
+            provider_request_id: payload
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(request_id),
+            usage: payload
+                .get("usage")
+                .or_else(|| payload.get("usageMetadata"))
+                .cloned(),
+            retry_after: None,
+        }
+    }
 }
 
 impl From<AiError> for ProviderFailure {
@@ -48,6 +67,7 @@ impl From<AiError> for ProviderFailure {
             error,
             provider_request_id: None,
             retry_after: None,
+            usage: None,
         }
     }
 }

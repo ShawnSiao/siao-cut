@@ -33,6 +33,29 @@ struct ReviewItem {
     segment_id: Option<String>,
 }
 
+pub(crate) fn validate_processed_segments(expected: &BTreeSet<&str>, result: &Value) -> Result<()> {
+    let processed = result
+        .get("processedSegmentIds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("agent_batch_incomplete: Agent 结果缺少已处理字幕段"))?;
+    let mut processed_ids = BTreeSet::new();
+    for value in processed {
+        let id = value
+            .as_str()
+            .ok_or_else(|| anyhow!("agent_output_invalid: 已处理字幕段 ID 无效"))?;
+        if !processed_ids.insert(id) {
+            bail!("agent_segment_duplicate: Agent 结果重复声明字幕段")
+        }
+        if !expected.contains(id) {
+            bail!("agent_segment_unauthorized: Agent 结果包含批次外字幕段")
+        }
+    }
+    if &processed_ids != expected {
+        bail!("agent_batch_incomplete: Agent 未确认处理批次中的全部字幕段")
+    }
+    Ok(())
+}
+
 pub(crate) fn stage_in_transaction(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -50,16 +73,53 @@ pub(crate) fn stage_in_transaction(
     if exists {
         bail!("task_patch_already_submitted: 任务已提交过补丁")
     }
-    let base_project = load_version_project(tx, project_id, base_version_id)?;
-    let items = proposed_items(tx, project_id, kind, language, &base_project, response)?;
-    if items.is_empty() {
-        bail!("Agent 响应没有可审阅的修改")
-    }
+    let (status, items) = if kind == "proofread"
+        && response
+            .get("patches")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
+        if response.get("segments").is_some()
+            || [
+                ("taskId", task_id),
+                ("projectId", project_id),
+                ("kind", kind),
+            ]
+            .iter()
+            .any(|(field, expected)| {
+                response
+                    .get(*field)
+                    .is_some_and(|value| value.as_str() != Some(*expected))
+            })
+        {
+            bail!("agent_output_invalid: 校对结果与当前任务不匹配")
+        }
+        if project::current_version_id(tx, project_id)?.as_deref() != Some(base_version_id) {
+            bail!("agent_project_version_conflict: 校对期间项目版本已变化，请重新校对")
+        }
+        // An empty stored scope must not fall back to all current project segments.
+        let ids = tx
+            .prepare("SELECT segment_id FROM task_segments WHERE task_id=?1")?
+            .query_map([task_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.is_empty() {
+            bail!("agent_batch_incomplete: 校对任务没有目标字幕")
+        }
+        validate_processed_segments(&ids.iter().map(String::as_str).collect(), response)?;
+        ("no_changes", Vec::new())
+    } else {
+        let base_project = load_version_project(tx, project_id, base_version_id)?;
+        let items = proposed_items(tx, project_id, kind, language, &base_project, response)?;
+        if items.is_empty() {
+            bail!("Agent 响应没有可审阅的修改")
+        }
+        ("pending_review", items)
+    };
     let patch_set_id = new_id("patch");
     let created_at = now();
     tx.execute(
-        "INSERT INTO agent_patch_sets(id,task_id,project_id,kind,language,status,base_version_id,created_at) VALUES(?1,?2,?3,?4,?5,'pending_review',?6,?7)",
-        params![&patch_set_id, task_id, project_id, kind, language, base_version_id, &created_at],
+        "INSERT INTO agent_patch_sets(id,task_id,project_id,kind,language,status,base_version_id,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![&patch_set_id, task_id, project_id, kind, language, status, base_version_id, &created_at],
     )?;
     for (ordinal, item) in items.iter().enumerate() {
         tx.execute(

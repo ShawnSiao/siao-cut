@@ -43,7 +43,7 @@ it("renders one primary status region and keeps remaining activities in details"
   expect(screen.getAllByRole("region", { name: "项目任务状态" })).toHaveLength(1);
   expect(screen.getByText("候选结果等待确认")).toBeTruthy();
   fireEvent.click(screen.getByText("查看其余 1 项任务"));
-  expect(screen.getByText("流程失败 · 本地转录")).toBeTruthy();
+  expect(screen.getByText("流程失败 · 本地转写")).toBeTruthy();
 });
 
 

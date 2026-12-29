@@ -134,6 +134,16 @@ pub enum ProjectOperation {
         start: f64,
         end: f64,
     },
+    OffsetSelection {
+        // Least significant bit first, 32 segments per word in transcript order.
+        mask: Vec<u32>,
+        segment_count: u32,
+        delta: f64,
+    },
+    OffsetAll {
+        segment_count: u32,
+        delta: f64,
+    },
     Offset {
         segment_ids: Vec<String>,
         delta: f64,
@@ -144,6 +154,9 @@ pub enum ProjectOperation {
     },
     Undo,
     Redo,
+    MoveHistory {
+        undo: bool,
+    },
     Restore {
         version_id: String,
     },
@@ -197,18 +210,22 @@ impl ProjectOperation {
                 "review",
                 "history",
             ],
-            Split { .. } | Merge { .. } | Timing { .. } | Offset { .. } | ImportSubtitle { .. } => {
-                &[
-                    "transcript",
-                    "translations",
-                    "edits",
-                    "speakers",
-                    "insights",
-                    "review",
-                    "timeline",
-                    "history",
-                ]
-            }
+            Split { .. }
+            | Merge { .. }
+            | Timing { .. }
+            | Offset { .. }
+            | OffsetAll { .. }
+            | OffsetSelection { .. }
+            | ImportSubtitle { .. } => &[
+                "transcript",
+                "translations",
+                "edits",
+                "speakers",
+                "insights",
+                "review",
+                "timeline",
+                "history",
+            ],
             ReviewPatch { .. } | ReviewAll { .. } => &[
                 "transcript",
                 "translations",
@@ -219,7 +236,7 @@ impl ProjectOperation {
                 "timeline",
                 "history",
             ],
-            Undo | Redo | Restore { .. } => &[
+            Undo | Redo | MoveHistory { .. } | Restore { .. } => &[
                 "transcript",
                 "translations",
                 "glossary",

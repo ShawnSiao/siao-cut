@@ -301,19 +301,19 @@ pub fn effective_segment_status(
 }
 
 pub fn target_segment_ids(project: &Project, language: &str) -> Vec<String> {
-    let translated = project.translations.get(language);
+    let mut translated = std::collections::HashMap::new();
+    if let Some(track) = project.translations.get(language) {
+        for entry in &track.segments {
+            translated.entry(entry.segment_id.as_str()).or_insert(entry);
+        }
+    }
     project
         .transcript
         .segments
         .iter()
         .filter(|source| {
             translated
-                .and_then(|translation| {
-                    translation
-                        .segments
-                        .iter()
-                        .find(|item| item.segment_id == source.id)
-                })
+                .get(source.id.as_str())
                 .is_none_or(|item| effective_segment_status(source, item, language) != "current")
         })
         .map(|segment| segment.id.clone())

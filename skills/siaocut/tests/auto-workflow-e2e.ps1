@@ -112,11 +112,17 @@ function Resolve-AgentGate {
     if ($before.project.translations.PSObject.Properties.Name -contains 'es') {
         throw 'Translation existed before the Agent result was reviewed.'
     }
-    $claim = Invoke-Core -Arguments @('task', 'claim', '--worker', 'auto-e2e-agent')
-    if ([string]$claim.taskId -ne [string]$Workflow.agentTaskId) {
+    $claimPath = Join-Path $work ("claim-$($Workflow.agentTaskId).json")
+    $receipt = Invoke-Core -Arguments @('task', 'claim', [string]$Workflow.agentTaskId, '--worker', 'auto-e2e-agent', '--payload-output', $claimPath)
+    if ([string]$receipt.taskId -ne [string]$Workflow.agentTaskId) {
         throw 'Agent claimed a task outside the active automatic workflow.'
     }
-    $patches = @($before.project.transcript.segments | ForEach-Object {
+    if ((Get-FileHash -LiteralPath $claimPath -Algorithm SHA256).Hash -ne $receipt.payloadFile.sha256) {
+        throw 'Claim payload hash mismatch.'
+    }
+    $claim = Get-Content -LiteralPath $claimPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $claim.leaseId -or $claim.leaseId -ne $receipt.leaseId) { throw 'Missing or mismatched claim lease.' }
+    $patches = @($claim.segments | ForEach-Object {
         [ordered]@{
             segmentId = [string]$_.id
             before = [string]$_.text
@@ -128,11 +134,11 @@ function Resolve-AgentGate {
     if ($patches.Count -eq 0) { throw 'Agent gate project has no transcript segments.' }
     $responsePath = Join-Path $work ("agent-$($Workflow.id).json")
     $responseJson = [ordered]@{
-        baseVersionId = [string]$claim.payload.baseVersionId
+        baseVersionId = [string]$claim.baseVersionId
         patches = $patches
     } | ConvertTo-Json -Depth 8
     [IO.File]::WriteAllText($responsePath, $responseJson, [Text.UTF8Encoding]::new($false))
-    Invoke-Core -Arguments @('task', 'submit', [string]$claim.taskId, '--worker', 'auto-e2e-agent', '--response', $responsePath) | Out-Null
+    Invoke-Core -Arguments @('task', 'submit', [string]$claim.taskId, '--worker', 'auto-e2e-agent', '--lease-id', [string]$claim.leaseId, '--response', $responsePath) | Out-Null
     $staged = Invoke-Core -Arguments @('project', 'show', [string]$Workflow.projectId)
     if ($staged.project.translations.PSObject.Properties.Name -contains 'es') {
         throw 'Agent submission changed the project before human review.'
